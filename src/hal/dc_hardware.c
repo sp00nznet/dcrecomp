@@ -594,7 +594,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             uint32_t copy_len = c2d_len;
                             if (vram_offset + copy_len > DC_VRAM_SIZE)
                                 copy_len = DC_VRAM_SIZE - vram_offset;
-                            memcpy(vram + vram_offset, ram + src_offset, copy_len);
+                            memcpy(vram + vram_offset, ram + src_offset, copy_len); sh4_vram_dirty(vram_offset, copy_len);
                             if (ch2_log <= 20)
                                 printf("[CH2-DMA] Texture upload: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);
@@ -607,7 +607,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             uint32_t copy_len = c2d_len;
                             if (vram_offset + copy_len > DC_VRAM_SIZE)
                                 copy_len = DC_VRAM_SIZE - vram_offset;
-                            memcpy(vram + vram_offset, ram + src_offset, copy_len);
+                            memcpy(vram + vram_offset, ram + src_offset, copy_len); sh4_vram_dirty(vram_offset, copy_len);
                             if (ch2_log <= 20)
                                 printf("[CH2-DMA] Direct VRAM: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);

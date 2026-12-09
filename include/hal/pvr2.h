@@ -58,6 +58,7 @@ const PVR2Batch *pvr2_ta_get_batches(int list_type, int *count);
 /* Texture decoding (pvr2_tex.c): RGBA8888 into out (w*h words). */
 int pvr2_tex_size(uint32_t tsp, int *w, int *h);
 int pvr2_tex_decode(uint32_t tsp, uint32_t tcw, uint32_t *out);
+void pvr2_tex_range(uint32_t tsp, uint32_t tcw, uint32_t *start, uint32_t *len);
 
 /* ========== TA FIFO API ========== */
 

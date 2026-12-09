@@ -333,46 +333,65 @@ int pvr2_screenshot(const char *path) {
 }
 
 /* ---- textures ---- */
-#define TEX_CACHE 512
-typedef struct { uint32_t tsp_key, tcw, hash; GLuint tex; unsigned used; } TexEntry;
+#define TEX_CACHE 1024
+typedef struct { uint32_t tsp_key, tcw, gen, pal_gen; GLuint tex; unsigned used; } TexEntry;
 static TexEntry g_tc[TEX_CACHE];
 static unsigned g_tc_clock;
 static uint32_t *g_tex_buf;
+static uint32_t g_pal_gen = 1, g_pal_hash;
+static unsigned g_decodes, g_decoded_texels;
 static GLint u_tex, u_textured, u_shading, u_ignta, u_usea, u_punch, u_aref;
 
-static uint32_t tex_hash(const uint32_t *p, int n) {
+/* Newest write stamp of any VRAM page the texture reads. */
+static uint32_t tex_vram_gen(uint32_t tsp, uint32_t tcw) {
+    uint32_t start, len;
+    pvr2_tex_range(tsp, tcw, &start, &len);
+    uint32_t a = start >> SH4_VRAM_PAGE_SHIFT;
+    uint32_t b = (start + len - 1) >> SH4_VRAM_PAGE_SHIFT;
+    uint32_t g = 0, npages = 0x800000u >> SH4_VRAM_PAGE_SHIFT;
+    for (uint32_t i = a; i <= b; i++) {
+        uint32_t v = g_vram_page_gen[i & (npages - 1)];
+        if (v > g) g = v;
+    }
+    return g;
+}
+
+/* Palette RAM is a Holly register block, not VRAM: hash it once a frame. */
+static void update_pal_gen(void) {
     uint32_t h = 2166136261u;
-    for (int i = 0; i < n; i += 7) h = (h ^ p[i]) * 16777619u;
-    return h;
+    for (uint32_t i = 0; i < 1024; i++) h = (h ^ dc_hw_peek_reg(0x005F9000 + i * 4)) * 16777619u;
+    h ^= dc_hw_peek_reg(0x005F8108);
+    if (h != g_pal_hash) { g_pal_hash = h; g_pal_gen++; }
 }
 
 static GLuint get_texture(uint32_t tsp, uint32_t tcw) {
     int w, h;
     pvr2_tex_size(tsp, &w, &h);
-    if (!g_tex_buf) g_tex_buf = (uint32_t *)malloc(1024 * 1024 * 4);
-    if (pvr2_tex_decode(tsp, tcw, g_tex_buf) != 0) return 0;
     uint32_t key = tsp & 0x3F;
-    uint32_t hs = tex_hash(g_tex_buf, w * h);
-    TexEntry *victim = &g_tc[0];
+    int fmt = (tcw >> 27) & 7;
+    uint32_t pg = (fmt == 5 || fmt == 6) ? g_pal_gen : 0;
+    uint32_t vg = tex_vram_gen(tsp, tcw);
+    TexEntry *victim = &g_tc[0], *hit = NULL;
     for (int i = 0; i < TEX_CACHE; i++) {
         TexEntry *e = &g_tc[i];
-        if (e->tex && e->tcw == tcw && e->tsp_key == key) {
-            e->used = ++g_tc_clock;
-            if (e->hash != hs) {
-                glBindTexture(GL_TEXTURE_2D, e->tex);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
-                e->hash = hs;
-            }
-            return e->tex;
-        }
+        if (e->tex && e->tcw == tcw && e->tsp_key == key) { hit = e; break; }
         if (!e->tex || e->used < victim->used) victim = e;
     }
-    if (!victim->tex) glGenTextures(1, &victim->tex);
-    glBindTexture(GL_TEXTURE_2D, victim->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
-    victim->tcw = tcw; victim->tsp_key = key; victim->hash = hs;
-    victim->used = ++g_tc_clock;
-    return victim->tex;
+    if (hit && hit->gen >= vg && hit->pal_gen == pg) {
+        hit->used = ++g_tc_clock;
+        return hit->tex;
+    }
+    if (!g_tex_buf) g_tex_buf = (uint32_t *)malloc(1024 * 1024 * 4);
+    g_decodes++; g_decoded_texels += (unsigned)(w * h);
+    if (pvr2_tex_decode(tsp, tcw, g_tex_buf) != 0) return 0;
+    TexEntry *e = hit ? hit : victim;
+    if (!e->tex) glGenTextures(1, &e->tex);
+    glBindTexture(GL_TEXTURE_2D, e->tex);
+    if (hit) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
+    else     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
+    e->tcw = tcw; e->tsp_key = key; e->gen = g_vram_gen; e->pal_gen = pg;
+    e->used = ++g_tc_clock;
+    return e->tex;
 }
 
 /* Per-frame decode cache: a texture used by many batches is decoded once. */
@@ -453,6 +472,7 @@ void pvr2_render_frame(void) {
         u_aref = glGetUniformLocation(g_shader, "uAlphaRef");
     }
     g_nft = 0;
+    update_pal_gen();
     glViewport(0, 0, g_width, g_height);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -522,6 +542,14 @@ void pvr2_render_frame(void) {
         }
     }
 
+    { static int bl = -1; static unsigned fr = 0;
+      if (bl < 0) bl = getenv("DCRECOMP_BATCHLOG") ? 1 : 0;
+      if (bl && (++fr % 60) == 0) {
+          int n0, n1, n2;
+          pvr2_ta_get_batches(PVR2_LIST_OPAQUE, &n0); pvr2_ta_get_batches(PVR2_LIST_PUNCHTHRU, &n1);
+          pvr2_ta_get_batches(PVR2_LIST_TRANS, &n2);
+          printf("[BATCH] op=%d pt=%d tr=%d textures=%d decodes/60f=%u texels=%u\n", n0, n1, n2, g_nft, g_decodes, g_decoded_texels); g_decodes = g_decoded_texels = 0;
+      } }
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);

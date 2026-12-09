@@ -169,3 +169,22 @@ int pvr2_tex_decode(uint32_t tsp, uint32_t tcw, uint32_t *out) {
 #undef RD8
 #undef RD16
 }
+
+/* VRAM bytes a texture reads (64-bit view), for change tracking. Generous:
+ * mipmapped textures count every level, VQ its codebook. */
+void pvr2_tex_range(uint32_t tsp, uint32_t tcw, uint32_t *start, uint32_t *len) {
+    uint32_t w = 8u << ((tsp >> 3) & 7), h = 8u << (tsp & 7);
+    int mip = (tcw >> 31) & 1, vq = (tcw >> 30) & 1, fmt = (tcw >> 27) & 7;
+    int scan = (tcw >> 26) & 1, strd = (tcw >> 25) & 1;
+    uint32_t texels = w * h, n;
+    if (vq)                 n = 2048 + texels / 4;
+    else if (fmt == 5)      n = texels / 2;
+    else if (fmt == 6)      n = texels;
+    else if (scan && strd && !mip) {
+        uint32_t s = (dc_hw_peek_reg(0x005F80E4) & 31) * 32;
+        n = (s ? s : w) * h * 2;
+    } else                  n = texels * 2;
+    if (mip) n = n * 4 / 3 + 64;
+    *start = (tcw & 0x1FFFFF) << 3;
+    *len = n;
+}

@@ -476,6 +476,9 @@ uint8_t *sh4_get_ram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->ram : NULL;
 }
 
+uint32_t g_vram_page_gen[0x800000u >> SH4_VRAM_PAGE_SHIFT];
+uint32_t g_vram_gen;
+
 uint8_t *sh4_get_vram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->vram : NULL;
 }
@@ -1028,11 +1031,11 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        cpu->vram[phys - DC_VRAM_BASE] = val;
+        cpu->vram[phys - DC_VRAM_BASE] = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 1);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        cpu->vram[phys - 0x05000000] = val;
+        cpu->vram[phys - 0x05000000] = val; sh4_vram_dirty(phys - 0x05000000, 1);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
@@ -1058,11 +1061,11 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        *(uint16_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val;
+        *(uint16_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 2);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        *(uint16_t *)(cpu->vram + (phys - 0x05000000)) = val;
+        *(uint16_t *)(cpu->vram + (phys - 0x05000000)) = val; sh4_vram_dirty(phys - 0x05000000, 2);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
@@ -1192,11 +1195,11 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        *(uint32_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val;
+        *(uint32_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 4);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        *(uint32_t *)(cpu->vram + (phys - 0x05000000)) = val;
+        *(uint32_t *)(cpu->vram + (phys - 0x05000000)) = val; sh4_vram_dirty(phys - 0x05000000, 4);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
@@ -1289,7 +1292,7 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
     } else if (dest >= DC_VRAM_BASE && dest < DC_VRAM_BASE + DC_VRAM_SIZE) {
         uint32_t offset = dest - DC_VRAM_BASE;
         if (offset + 32 <= DC_VRAM_SIZE) {
-            memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32);
+            memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32); sh4_vram_dirty(offset, 32);
         }
     } else {
         for (int i = 0; i < 8; i++) {

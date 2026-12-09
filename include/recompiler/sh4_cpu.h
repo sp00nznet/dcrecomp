@@ -153,6 +153,18 @@ void sh4_set_cpu_ref(SH4CPU *cpu);
 /* Get raw memory pointers (for DMA) */
 uint8_t *sh4_get_ram_ptr(void);
 uint8_t *sh4_get_vram_ptr(void);
+
+/* VRAM write tracking, by 4 KB page. Every write stamps its page with a
+ * counter that only grows, so a cached decode of VRAM (a texture) is still
+ * good while none of its pages carries a stamp newer than the decode. */
+#define SH4_VRAM_PAGE_SHIFT 12
+extern uint32_t g_vram_page_gen[];
+extern uint32_t g_vram_gen;
+static inline void sh4_vram_dirty(uint32_t off, uint32_t len) {
+    uint32_t a = off >> SH4_VRAM_PAGE_SHIFT, b = (off + (len ? len - 1 : 0)) >> SH4_VRAM_PAGE_SHIFT;
+    uint32_t g = ++g_vram_gen;
+    for (uint32_t i = a; i <= b && i < (0x800000u >> SH4_VRAM_PAGE_SHIFT); i++) g_vram_page_gen[i] = g;
+}
 uint8_t *sh4_get_aica_ram_ptr(void);
 
 /* Answer reads of one word of sound RAM with `value`, as the sound

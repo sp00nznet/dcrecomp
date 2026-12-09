@@ -352,6 +352,15 @@ static void ta_process_vertex(const uint32_t *data) {
  * usable list type of its own, so the interrupt it raises is the one for
  * whatever list the polygons before it belonged to. */
 static int open_list = 0;
+/* Polygons since the last End Of List, and the lists already closed since the
+ * last TA_LIST_INIT/STARTRENDER. Kamui closes every list of a frame in order
+ * (opaque, opaque modifier, translucent, translucent modifier, punch-through),
+ * sending a bare End Of List for the empty ones. A bare EOL therefore closes
+ * the next list in that order, not the last one that had polygons: Border Down
+ * draws only a translucent loading bar, and Kamui's DMA queue waited for the
+ * opaque list's interrupt (bit 7) that it never got. */
+static int list_has_polys = 0;
+static unsigned lists_closed = 0;
 
 static void ta_process_packet(const uint32_t *data) {
     int para_type = (data[0] >> 29) & 7;
@@ -364,7 +373,17 @@ static void ta_process_packet(const uint32_t *data) {
          * translucent and translucent modifier are consecutive; punch-through
          * sits on its own bit. */
         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
-        dc_hw_raise_istnrm(eol_bit[open_list & 7]);
+        { int lt = open_list & 7;
+          if (!list_has_polys) {
+              static const int order[5] = { 0, 1, 2, 3, 4 };
+              for (int i = 0; i < 5; i++)
+                  if (!(lists_closed & (1u << order[i]))) { lt = order[i]; break; }
+          }
+          lists_closed |= 1u << lt;
+          list_has_polys = 0;
+          static int n = 0; int bit = eol_bit[lt];
+          if (n++ < 20) printf("[TA] end of list %d -> ISTNRM bit %d\n", lt, bit);
+          dc_hw_raise_istnrm(bit); }
         g_ta.strip_count = 0;
         break;
     }
@@ -377,6 +396,7 @@ static void ta_process_packet(const uint32_t *data) {
     case TA_PARAM_SPRITE: {
         int lt = (data[0] >> 24) & 7;
         open_list = lt;
+        list_has_polys = 1;
         list_type_hist[lt]++;
         int poly_size = ta_poly_size(data[0]);
         if (poly_size == 64) {
@@ -462,6 +482,8 @@ static int g_ta_has_drawn = 0;
 int pvr2_ta_has_drawn(void) { return g_ta_has_drawn; }
 
 void pvr2_ta_reset(void) {
+    lists_closed = 0;
+    list_has_polys = 0;
     if (g_ta.total_vertices > 0) g_ta_has_drawn = 1;
     /* Report the first frame that actually carries geometry: the interesting
      * moment is when a game stops submitting empty lists. */

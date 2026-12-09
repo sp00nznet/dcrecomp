@@ -6,6 +6,7 @@
  */
 
 #include "hal/pvr2.h"
+#include "hal/dc_hardware.h"
 #include "recompiler/sh4_cpu.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -22,29 +23,55 @@ static GLint  g_uniform_screen_size;
 static int    g_width = 640;
 static int    g_height = 480;
 
-/* Vertex shader: PVR2 screen-space coords → NDC */
+/* Vertex shader: PVR2 screen-space coords -> clip space. z is 1/w; giving
+ * GL a clip w of 1/z makes it interpolate UVs and colours perspective-correct,
+ * as the PVR2 does. Depth is 1/(1+z): nearer (larger 1/w) is smaller. */
 static const char *vert_shader_src =
     "#version 330 core\n"
     "layout(location = 0) in vec3 aPos;\n"
     "layout(location = 1) in vec2 aUV;\n"
     "layout(location = 2) in vec4 aColor;\n"
     "out vec4 vColor;\n"
+    "out vec2 vUV;\n"
     "uniform vec2 uScreenSize;\n"
     "void main() {\n"
+    "    float iw = aPos.z > 1e-8 ? aPos.z : 1e-8;\n"
+    "    float w = 1.0 / iw;\n"
     "    float x = (aPos.x / uScreenSize.x) * 2.0 - 1.0;\n"
     "    float y = 1.0 - (aPos.y / uScreenSize.y) * 2.0;\n"
-    "    float z = clamp(aPos.z * 0.0001, 0.0, 1.0);\n"
-    "    gl_Position = vec4(x, y, z, 1.0);\n"
+    "    float d = 1.0 / (1.0 + iw);\n"
+    "    gl_Position = vec4(x * w, y * w, (d * 2.0 - 1.0) * w, w);\n"
     "    vColor = aColor;\n"
+    "    vUV = aUV;\n"
     "}\n";
 
-/* Fragment shader: pass-through color */
+/* Fragment shader: TSP texture/shading instruction, alpha handling and the
+ * punch-through alpha test. */
 static const char *frag_shader_src =
     "#version 330 core\n"
     "in vec4 vColor;\n"
+    "in vec2 vUV;\n"
     "out vec4 FragColor;\n"
+    "uniform sampler2D uTex;\n"
+    "uniform int uTextured;\n"
+    "uniform int uShading;\n"     /* 0 decal, 1 modulate, 2 decal alpha, 3 modulate alpha */
+    "uniform int uIgnoreTexA;\n"
+    "uniform int uUseAlpha;\n"
+    "uniform int uPunch;\n"
+    "uniform float uAlphaRef;\n"
     "void main() {\n"
-    "    FragColor = vColor;\n"
+    "    vec4 c = vColor;\n"
+    "    if (uUseAlpha == 0) c.a = 1.0;\n"
+    "    if (uTextured != 0) {\n"
+    "        vec4 t = texture(uTex, vUV);\n"
+    "        if (uIgnoreTexA != 0) t.a = 1.0;\n"
+    "        if (uShading == 0) c = t;\n"
+    "        else if (uShading == 1) c = vec4(t.rgb * c.rgb, t.a);\n"
+    "        else if (uShading == 2) c = vec4(mix(c.rgb, t.rgb, t.a), c.a);\n"
+    "        else c = t * c;\n"
+    "    }\n"
+    "    if (uPunch != 0 && c.a < uAlphaRef) discard;\n"
+    "    FragColor = c;\n"
     "}\n";
 
 static GLuint compile_shader(GLenum type, const char *source) {
@@ -305,54 +332,200 @@ int pvr2_screenshot(const char *path) {
     return 0;
 }
 
-void pvr2_render_frame(void) {
+/* ---- textures ---- */
+#define TEX_CACHE 512
+typedef struct { uint32_t tsp_key, tcw, hash; GLuint tex; unsigned used; } TexEntry;
+static TexEntry g_tc[TEX_CACHE];
+static unsigned g_tc_clock;
+static uint32_t *g_tex_buf;
+static GLint u_tex, u_textured, u_shading, u_ignta, u_usea, u_punch, u_aref;
+
+static uint32_t tex_hash(const uint32_t *p, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i += 7) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static GLuint get_texture(uint32_t tsp, uint32_t tcw) {
+    int w, h;
+    pvr2_tex_size(tsp, &w, &h);
+    if (!g_tex_buf) g_tex_buf = (uint32_t *)malloc(1024 * 1024 * 4);
+    if (pvr2_tex_decode(tsp, tcw, g_tex_buf) != 0) return 0;
+    uint32_t key = tsp & 0x3F;
+    uint32_t hs = tex_hash(g_tex_buf, w * h);
+    TexEntry *victim = &g_tc[0];
+    for (int i = 0; i < TEX_CACHE; i++) {
+        TexEntry *e = &g_tc[i];
+        if (e->tex && e->tcw == tcw && e->tsp_key == key) {
+            e->used = ++g_tc_clock;
+            if (e->hash != hs) {
+                glBindTexture(GL_TEXTURE_2D, e->tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
+                e->hash = hs;
+            }
+            return e->tex;
+        }
+        if (!e->tex || e->used < victim->used) victim = e;
+    }
+    if (!victim->tex) glGenTextures(1, &victim->tex);
+    glBindTexture(GL_TEXTURE_2D, victim->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_tex_buf);
+    victim->tcw = tcw; victim->tsp_key = key; victim->hash = hs;
+    victim->used = ++g_tc_clock;
+    return victim->tex;
+}
+
+/* Per-frame decode cache: a texture used by many batches is decoded once. */
+typedef struct { uint32_t tsp_key, tcw; GLuint tex; } FrameTex;
+static FrameTex g_ft[1024]; static int g_nft;
+
+static GLuint frame_texture(uint32_t tsp, uint32_t tcw) {
+    uint32_t key = tsp & 0x3F;
+    for (int i = 0; i < g_nft; i++)
+        if (g_ft[i].tcw == tcw && g_ft[i].tsp_key == key) return g_ft[i].tex;
+    GLuint t = get_texture(tsp, tcw);
+    if (g_nft < 1024) { g_ft[g_nft].tcw = tcw; g_ft[g_nft].tsp_key = key; g_ft[g_nft].tex = t; g_nft++; }
+    return t;
+}
+
+static GLenum blend_factor(int f, int is_src) {
+    switch (f & 7) {
+    case 0: return GL_ZERO;
+    case 1: return GL_ONE;
+    case 2: return is_src ? GL_DST_COLOR : GL_SRC_COLOR;
+    case 3: return is_src ? GL_ONE_MINUS_DST_COLOR : GL_ONE_MINUS_SRC_COLOR;
+    case 4: return GL_SRC_ALPHA;
+    case 5: return GL_ONE_MINUS_SRC_ALPHA;
+    case 6: return GL_DST_ALPHA;
+    default: return GL_ONE_MINUS_DST_ALPHA;
+    }
+}
+
+static GLenum depth_func(uint32_t isp) {
+    /* PVR compares 1/w; our depth is decreasing in 1/w, so the sense flips. */
+    switch ((isp >> 29) & 7) {
+    case 0: return GL_NEVER;
+    case 1: return GL_GREATER;
+    case 2: return GL_EQUAL;
+    case 3: return GL_GEQUAL;
+    case 4: return GL_LESS;
+    case 5: return GL_NOTEQUAL;
+    case 6: return GL_LEQUAL;
+    default: return GL_ALWAYS;
+    }
+}
+
+static void bg_clear(void) {
+    /* The background plane's colour is the packed colour of its first vertex
+     * (ISP_BACKGND_T at 0x005F808C points at it in VRAM). */
+    const uint8_t *vram = sh4_get_vram_ptr();
+    uint32_t bgt = dc_hw_peek_reg(0x005F808C);
+    uint32_t pb  = dc_hw_peek_reg(0x005F8020);   /* PARAM_BASE */
+    float r = 0, g = 0, b = 0;
+    if (vram) {
+        uint32_t tag = (bgt >> 3) & 0x1FFFFF;    /* in 32-bit words */
+        int skip = (bgt >> 24) & 7;
+        int texd = (bgt >> 27) & 1 ? 0 : 0;
+        (void)texd;
+        uint32_t a = (pb & 0xF00000) + tag * 4;
+        uint32_t isp = *(const uint32_t *)(vram + (a & (DC_VRAM_SIZE - 4)));
+        int textured = (isp >> 25) & 1;
+        uint32_t col_off = a + 12 + 12 + (textured ? 8 : 0);   /* ISP,TSP,TCW, xyz, [uv] */
+        (void)skip;
+        uint32_t c = *(const uint32_t *)(vram + (col_off & (DC_VRAM_SIZE - 4)));
+        r = ((c >> 16) & 0xFF) / 255.0f; g = ((c >> 8) & 0xFF) / 255.0f; b = (c & 0xFF) / 255.0f;
+    }
+    glClearColor(r, g, b, 1.0f);
+    glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void pvr2_render_frame(void) {
+    static int inited = 0;
+    if (!inited) {
+        inited = 1;
+        u_tex = glGetUniformLocation(g_shader, "uTex");
+        u_textured = glGetUniformLocation(g_shader, "uTextured");
+        u_shading = glGetUniformLocation(g_shader, "uShading");
+        u_ignta = glGetUniformLocation(g_shader, "uIgnoreTexA");
+        u_usea = glGetUniformLocation(g_shader, "uUseAlpha");
+        u_punch = glGetUniformLocation(g_shader, "uPunch");
+        u_aref = glGetUniformLocation(g_shader, "uAlphaRef");
+    }
+    g_nft = 0;
+    glViewport(0, 0, g_width, g_height);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    bg_clear();
 
     glUseProgram(g_shader);
     glUniform2f(g_uniform_screen_size, (float)g_width, (float)g_height);
+    glUniform1i(u_tex, 0);
+    glUniform1f(u_aref, (dc_hw_peek_reg(0x005F811C) & 0xFF) / 255.0f);
+    glActiveTexture(GL_TEXTURE0);
 
     glBindVertexArray(g_vao);
-    /* Bind our own buffer before uploading into it. A vertex array object
-     * remembers which buffer each attribute came from, but GL_ARRAY_BUFFER
-     * itself is global state - and the framebuffer present binds its own quad
-     * buffer there. Without this, the geometry upload lands in that quad, the
-     * draw reads attributes from a buffer that still holds twelve floats, and
-     * the driver walks off the end of it. */
+    /* Bind our own buffer before uploading into it: GL_ARRAY_BUFFER is global
+     * state and the framebuffer present binds its own quad buffer there. */
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
 
-    /* Draw lists in order: opaque → punch-through → translucent */
-    int draw_order[] = {
-        PVR2_LIST_OPAQUE,
-        PVR2_LIST_PUNCHTHRU,
-        PVR2_LIST_TRANS
-    };
-
+    static const int draw_order[] = { PVR2_LIST_OPAQUE, PVR2_LIST_PUNCHTHRU, PVR2_LIST_TRANS };
     for (int i = 0; i < 3; i++) {
-        const PVR2TriList *list = pvr2_ta_get_list(draw_order[i]);
+        int lt = draw_order[i];
+        const PVR2TriList *list = pvr2_ta_get_list(lt);
         if (!list || list->count == 0) continue;
+        int nb = 0;
+        const PVR2Batch *bt = pvr2_ta_get_batches(lt, &nb);
 
-        /* Upload vertex data */
         glBufferData(GL_ARRAY_BUFFER,
                      (GLsizeiptr)(list->count * sizeof(PVR2RenderVertex)),
                      list->vertices, GL_STREAM_DRAW);
+        glUniform1i(u_punch, lt == PVR2_LIST_PUNCHTHRU);
 
-        /* Blending for translucent list */
-        if (draw_order[i] == PVR2_LIST_TRANS) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glDepthMask(GL_FALSE);
-        } else {
-            glDisable(GL_BLEND);
-            glDepthMask(GL_TRUE);
+        for (int k = 0; k < nb; k++) {
+            const PVR2Batch *b = &bt[k];
+            int textured = (b->pcw >> 3) & 1;
+            uint32_t tsp = b->tsp;
+            glUniform1i(u_textured, textured);
+            glUniform1i(u_shading, (tsp >> 6) & 3);
+            glUniform1i(u_ignta, (tsp >> 19) & 1);
+            glUniform1i(u_usea, (tsp >> 20) & 1);
+            if (textured) {
+                GLuint t = frame_texture(tsp, b->tcw);
+                glBindTexture(GL_TEXTURE_2D, t);
+                GLint filt = ((tsp >> 13) & 3) ? GL_LINEAR : GL_NEAREST;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+                int clampu = (tsp >> 16) & 1, clampv = (tsp >> 15) & 1;
+                int flipu = (tsp >> 18) & 1, flipv = (tsp >> 17) & 1;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                    clampu ? GL_CLAMP_TO_EDGE : flipu ? GL_MIRRORED_REPEAT : GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                    clampv ? GL_CLAMP_TO_EDGE : flipv ? GL_MIRRORED_REPEAT : GL_REPEAT);
+            }
+            if (lt == PVR2_LIST_TRANS) {
+                glEnable(GL_BLEND);
+                glBlendFunc(blend_factor(tsp >> 29, 1), blend_factor(tsp >> 26, 0));
+                glDepthMask(GL_FALSE);
+                glDepthFunc(depth_func(b->isp));
+            } else {
+                glDisable(GL_BLEND);
+                glDepthMask((b->isp >> 26) & 1 ? GL_FALSE : GL_TRUE);  /* Z write disable */
+                glDepthFunc(depth_func(b->isp));
+            }
+            int cull = (b->isp >> 27) & 3;
+            if (cull >= 2) {
+                glEnable(GL_CULL_FACE);
+                glCullFace(cull == 2 ? GL_BACK : GL_FRONT);
+            } else glDisable(GL_CULL_FACE);
+            glDrawArrays(GL_TRIANGLES, b->start, b->count);
         }
-
-        glDrawArrays(GL_TRIANGLES, 0, list->count);
     }
 
-    /* Reset state */
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
-
+    glDisable(GL_CULL_FACE);
+    glDepthFunc(GL_LESS);
     glBindVertexArray(0);
     glUseProgram(0);
 }

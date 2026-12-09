@@ -437,12 +437,13 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
     case PVR_STARTRENDER:
         hw->pvr_rendering = true;
         hw->frame_count++;
-        if (hw->frame_count <= 3) {
+        { static int fl = -1; if (fl < 0) fl = getenv("DCRECOMP_FRAMELOG") ? 1 : 0;
+        if (hw->frame_count <= 3 || fl) {
             int pkts, verts, polys;
             pvr2_ta_get_stats(&pkts, &verts, &polys);
             printf("[PVR] STARTRENDER frame %d: %d packets, %d verts, %d polys\n",
                    hw->frame_count, pkts, verts, polys);
-        }
+        } }
         /* Render submitted geometry via OpenGL */
         { static int skip = -1; if (skip < 0) skip = getenv("DCRECOMP_NO_RENDER") ? 1 : 0;
           if (!skip) pvr2_render_frame(); }
@@ -929,6 +930,12 @@ uint32_t dc_hw_get_istnrm(DCHardware *hw) {
 
 uint32_t dc_hw_get_istext(DCHardware *hw) {
     return hw ? hw->sb_istext : 0;
+}
+
+uint32_t dc_hw_peek_reg(uint32_t addr) {
+    DCHardware *hw = sh4_get_hardware();
+    if (!hw || addr < 0x005F6800 || addr >= 0x005FA000) return 0;
+    return hw->hw_regs[hw_reg_idx(addr)];
 }
 
 void dc_hw_raise_istnrm(int bit) {

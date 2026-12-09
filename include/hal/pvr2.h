@@ -44,6 +44,21 @@ typedef struct {
     int capacity;
 } PVR2TriList;
 
+/* A run of triangles in one list that share one polygon header. */
+typedef struct {
+    int start, count;            /* vertex range in the list */
+    uint32_t pcw, isp, tsp, tcw;
+} PVR2Batch;
+
+#define PVR2_MAX_BATCHES 32768
+
+/* Batches of a list for the current frame. */
+const PVR2Batch *pvr2_ta_get_batches(int list_type, int *count);
+
+/* Texture decoding (pvr2_tex.c): RGBA8888 into out (w*h words). */
+int pvr2_tex_size(uint32_t tsp, int *w, int *h);
+int pvr2_tex_decode(uint32_t tsp, uint32_t tcw, uint32_t *out);
+
 /* ========== TA FIFO API ========== */
 
 /* Initialize TA state */

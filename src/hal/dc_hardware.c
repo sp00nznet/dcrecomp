@@ -57,6 +57,37 @@ static inline uint32_t hw_reg_idx(uint32_t addr) {
     return 0;
 }
 
+
+/* Scripted input for headless runs: DCRECOMP_INPUT="START@120-125,A@300-305"
+ * holds a button on controller 0 from the first frame to the last (inclusive,
+ * counted in STARTRENDERs). Names: A B X Y C Z D START UP DOWN LEFT RIGHT. */
+static void apply_input_script(DCHardware *hw) {
+    static int parsed = 0, n = 0;
+    static struct { uint32_t bit; int from, to; } ev[64];
+    if (!parsed) {
+        parsed = 1;
+        const char *e = getenv("DCRECOMP_INPUT");
+        static const struct { const char *name; uint32_t bit; } names[] = {
+            {"A",CONT_A},{"B",CONT_B},{"X",CONT_X},{"Y",CONT_Y},{"C",CONT_C},
+            {"Z",CONT_Z},{"D",CONT_D},{"START",CONT_START},{"UP",CONT_DPAD_UP},
+            {"DOWN",CONT_DPAD_DOWN},{"LEFT",CONT_DPAD_LEFT},{"RIGHT",CONT_DPAD_RIGHT}};
+        while (e && *e && n < 64) {
+            char nm[16]; int a = 0, b = 0, used = 0;
+            if (sscanf(e, "%15[A-Z]@%d-%d%n", nm, &a, &b, &used) < 3 || !used) break;
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+                if (!strcmp(nm, names[i].name)) { ev[n].bit = names[i].bit; ev[n].from = a; ev[n].to = b; n++; }
+            e += used; if (*e == ',') e++;
+        }
+        if (n) printf("[INPUT] %d scripted presses\n", n);
+    }
+    if (!n) return;
+    MapleController *c = &hw->controllers[0];
+    for (int i = 0; i < n; i++) {
+        if (hw->frame_count == ev[i].from) { c->buttons &= ~ev[i].bit; printf("[INPUT] frame %d press 0x%X\n", hw->frame_count, ev[i].bit); }
+        if (hw->frame_count == ev[i].to + 1) c->buttons |= ev[i].bit;
+    }
+}
+
 DCHardware* dc_hw_init(void) {
     DCHardware *hw = (DCHardware *)calloc(1, sizeof(DCHardware));
     if (!hw) return NULL;
@@ -466,6 +497,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         pvr2_ta_reset();
         /* Poll input events to keep window responsive */
         platform_poll_events(hw);
+        apply_input_script(hw);
         /* Signal render complete via interrupt */
         { static unsigned frames = 0; static uint64_t t0 = 0;
           uint64_t now = platform_get_ticks_ms();

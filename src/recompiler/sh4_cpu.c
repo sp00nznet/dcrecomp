@@ -142,12 +142,17 @@ static void watch_check(uint32_t addr, uint32_t val) {
                           printf("[LITWRITE] 0x%08X = 0x%08X\n", a | 0x80000000u, val); } break; }
                   if (lits[m] < a) l = m + 1; else h = m - 1; } } } }
 
-    { static int rl = -2; static uint32_t lo, hi;
+    /* DCRECOMP_WATCHRANGE=addr[:len[:value]] - non-zero writes in the range,
+     * or only writes of `value` when one is given. */
+    { static int rl = -2; static uint32_t lo, hi, want; static int has_want;
       if (rl == -2) { const char *e = getenv("DCRECOMP_WATCHRANGE");
-          if (e) { lo = (uint32_t)strtoul(e, NULL, 0); hi = lo + 0x20; rl = 1; }
+          if (e) { char *q; lo = (uint32_t)strtoul(e, &q, 0); hi = lo + 0x20;
+                   if (*q == ':') { hi = lo + (uint32_t)strtoul(q + 1, &q, 0);
+                       if (*q == ':') { want = (uint32_t)strtoul(q + 1, NULL, 0); has_want = 1; } }
+                   rl = 1; }
           else rl = 0; }
       if (rl == 1) { uint32_t a = addr & 0x1FFFFFFF;
-          if (val && a >= (lo & 0x1FFFFFFF) && a < (hi & 0x1FFFFFFF)) {
+          if (val && (!has_want || val == want) && a >= (lo & 0x1FFFFFFF) && a < (hi & 0x1FFFFFFF)) {
               static int n = 0;
               if (++n < 24) {
                   printf("[RANGE] 0x%08X = 0x%08X\n", addr, val);
@@ -434,10 +439,17 @@ void sh4_poll_irq(SH4CPU *cpu) {
                        every = e ? atoi(e) : 0; }
       if (every > 0 && (++n % every) == 0) sh4_dump_native_stack("irq"); }
 
+    /* pc too: a poll can land in a jsr's delay slot (the slot is often a
+     * load), after pc already holds the call target. The handler's own calls
+     * leave pc pointing at whatever they called last - Border Down's timer
+     * handler leaves the TMU register address 0xFFD8000C there, and the
+     * interrupted jsr then calls it. */
+    uint32_t saved_pc = cpu->pc;
     g_in_irq = true;
     g_irq_delivered++;
     g_irq_handler(cpu);
     g_in_irq = false;
+    cpu->pc = saved_pc;
 
     memcpy(cpu->r, f.r, sizeof f.r);
     cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;

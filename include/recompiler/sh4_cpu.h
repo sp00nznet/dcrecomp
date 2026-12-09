@@ -251,6 +251,7 @@ void sh4_set_irq_handler(void (*handler)(SH4CPU *cpu));
  * so a host main loop can also pump it explicitly. */
 void sh4_poll_irq(SH4CPU *cpu);
 void sh4_irq_reset_nesting(void);
+void sh4_set_post_irq_hook(void (*hook)(SH4CPU *cpu));
 
 /* Print a native backtrace. Recompiled functions are real C functions, so
  * this is the SH-4 call chain - unlike cpu->pr, which only moves on

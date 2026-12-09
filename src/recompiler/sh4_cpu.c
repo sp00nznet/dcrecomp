@@ -283,6 +283,13 @@ uint64_t dc_aica_arm_instructions(void);   /* hal/dc_hardware.c */
  * "inside a handler" flag would stay set and block every later interrupt. */
 void sh4_irq_reset_nesting(void) { g_in_irq = false; }
 
+/* Runs after an interrupt handler returns and the interrupted state has been
+ * restored - the point where hardware would execute the handler's rte. A game
+ * that patches the exception return address to preempt (switch threads on
+ * return from interrupt) needs to act exactly there. */
+static void (*g_post_irq_hook)(SH4CPU *cpu) = NULL;
+void sh4_set_post_irq_hook(void (*hook)(SH4CPU *cpu)) { g_post_irq_hook = hook; }
+
 void sh4_poll_irq(SH4CPU *cpu) {
     if (!g_hardware) return;
     /* ponytail: no nested interrupts. Hardware allows a handler that lowers
@@ -438,6 +445,7 @@ void sh4_poll_irq(SH4CPU *cpu) {
     cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
     memcpy(cpu->fr, f.fr, sizeof f.fr);
     memcpy(cpu->xf, f.xf, sizeof f.xf);
+    if (g_post_irq_hook) g_post_irq_hook(cpu);
 }
 
 DCHardware *sh4_get_hardware(void) {

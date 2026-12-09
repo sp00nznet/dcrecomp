@@ -767,6 +767,31 @@ class SH4Recompiler:
             return f"cpu->r[{n}] = cpu->sgr;", False, None, False
         if (opcode & 0xF0FF) == 0x00FA:  # STC DBR, Rn
             return f"cpu->r[{n}] = cpu->dbr;", False, None, False
+        # SR/GBR/VBR load/store through memory, and the banked R0_BANK-R7_BANK.
+        # A context switch saves and restores all of these; dropping them
+        # shifts every later field of the frame (Border Down: 8 bank registers
+        # = 32 bytes, so the restore read r1-r15 from the wrong place).
+        if (opcode & 0xF0FF) == 0x4007:  # LDC.L @Rm+, SR
+            return f"cpu->sr = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+        if (opcode & 0xF0FF) == 0x4017:  # LDC.L @Rm+, GBR
+            return f"cpu->gbr = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+        if (opcode & 0xF0FF) == 0x4027:  # LDC.L @Rm+, VBR
+            return f"cpu->vbr = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+        if (opcode & 0xF0FF) == 0x4003:  # STC.L SR, @-Rn
+            return f"cpu->r[{n}] -= 4; sh4_write32(cpu, cpu->r[{n}], cpu->sr);", False, None, False
+        if (opcode & 0xF0FF) == 0x4013:  # STC.L GBR, @-Rn
+            return f"cpu->r[{n}] -= 4; sh4_write32(cpu, cpu->r[{n}], cpu->gbr);", False, None, False
+        if (opcode & 0xF0FF) == 0x4023:  # STC.L VBR, @-Rn
+            return f"cpu->r[{n}] -= 4; sh4_write32(cpu, cpu->r[{n}], cpu->vbr);", False, None, False
+        b = (opcode >> 4) & 7
+        if (opcode & 0xF08F) == 0x408E:  # LDC Rm, Rb_BANK
+            return f"cpu->r_bank[{b}] = cpu->r[{n}];", False, None, False
+        if (opcode & 0xF08F) == 0x4087:  # LDC.L @Rm+, Rb_BANK
+            return f"cpu->r_bank[{b}] = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False
+        if (opcode & 0xF08F) == 0x0082:  # STC Rb_BANK, Rn
+            return f"cpu->r[{n}] = cpu->r_bank[{b}];", False, None, False
+        if (opcode & 0xF08F) == 0x4083:  # STC.L Rb_BANK, @-Rn
+            return f"cpu->r[{n}] -= 4; sh4_write32(cpu, cpu->r[{n}], cpu->r_bank[{b}]);", False, None, False
         for code_, reg in ((0x37, 'ssr'), (0x47, 'spc'), (0xF6, 'dbr')):
             if (opcode & 0xF0FF) == (0x4000 | code_):  # LDC.L @Rm+, reg
                 return f"cpu->{reg} = sh4_read32(cpu, cpu->r[{n}]); cpu->r[{n}] += 4;", False, None, False

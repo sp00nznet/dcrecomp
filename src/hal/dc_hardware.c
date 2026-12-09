@@ -592,6 +592,12 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
             hw->hw_regs[hw_reg_idx(SB_C2DLEN)] = 0;
             hw->sb_istnrm |= (1 << 19); /* CH2-DMA complete interrupt */
             hw->hw_regs[hw_reg_idx(SB_C2DST)] = 0;
+            /* The SH-4 side of the transfer finishes too: DMAC channel 2 has
+             * moved everything (DMATCR2 = 0) and flags Transfer End in CHCR2.
+             * Kamui's completion handler clears TE, and libraries that poll
+             * the DMAC instead of waiting for the interrupt look at both. */
+            sh4_set_dmac_reg(10, 0);                                   /* DMATCR2 */
+            sh4_set_dmac_reg(11, sh4_get_dmac_reg(11) | 2u);           /* CHCR2.TE */
         }
         break;
 
@@ -1285,6 +1291,17 @@ void dc_gdrom_signal_complete(DCHardware *hw) {
     hw->sb_istext |= 1u;          /* external: GD-ROM */
     hw->sb_istnrm |= (1u << 30);  /* summary bit for external interrupts */
     hw->sb_istnrm |= (1u << 14);  /* G1 DMA end - how a DMAREAD finishes */
+}
+
+/* What the BIOS's GD-ROM interrupt service does on hardware: reading the
+ * drive's status register drops its interrupt line. With the BIOS emulated at
+ * the syscall level nothing reads that register, so the line stayed up and the
+ * game's handler ran tens of thousands of times a second. */
+void dc_gdrom_ack(DCHardware *hw) {
+    if (!hw) return;
+    hw->sb_istext &= ~1u;
+    hw->sb_istnrm &= ~(1u << 14);
+    if (!hw->sb_istext) hw->sb_istnrm &= ~(1u << 30);
 }
 
 /* The AICA signals the SH-4 the same way the drive does: an external

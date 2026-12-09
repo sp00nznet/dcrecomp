@@ -219,6 +219,7 @@ uint32_t sh4_get_ram_mask(void);
 
 /* Get DMAC register value (for CH2-DMA etc.) */
 uint32_t sh4_get_dmac_reg(int idx);
+void sh4_set_dmac_reg(int idx, uint32_t val);
 
 /* Memory access functions */
 uint8_t  sh4_read8(SH4CPU *cpu, uint32_t addr);
@@ -249,6 +250,7 @@ void sh4_set_irq_handler(void (*handler)(SH4CPU *cpu));
  * run the game's IRQ handler. Called automatically from sh4_read32; exposed
  * so a host main loop can also pump it explicitly. */
 void sh4_poll_irq(SH4CPU *cpu);
+void sh4_irq_reset_nesting(void);
 
 /* Print a native backtrace. Recompiled functions are real C functions, so
  * this is the SH-4 call chain - unlike cpu->pr, which only moves on

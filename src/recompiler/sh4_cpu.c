@@ -102,7 +102,11 @@ void sh4_dump_native_stack(const char *tag) {
     printf("\n");
 }
 #else
-void sh4_dump_native_stack(const char *tag) { (void)tag; }
+/* No dbghelp off Windows: a game can supply its own stack dump (e.g. a shadow
+ * stack built with -finstrument-functions) by defining this hook. */
+__attribute__((weak)) void sh4_native_stack_hook(const char *tag);
+void sh4_dump_native_stack(const char *tag) { if (sh4_native_stack_hook) sh4_native_stack_hook(tag); }
+void sh4_install_crash_handler(void) {}
 #endif
 
 /* Write watchpoint. Set DCRECOMP_WATCH to an address (hex, 0x-prefixed) and
@@ -118,6 +122,26 @@ static uint32_t g_watch_addr2 = 0;
 static int g_watch_init = 0;
 
 static void watch_check(uint32_t addr, uint32_t val) {
+    /* DCRECOMP_LITWATCH=<file>: sorted list of literal-pool addresses (one per
+     * line). Reports the first write to each: the recompiler baked those
+     * literals into constants, so a game that rewrites its own literal pool
+     * runs with stale values. Feed what this finds to --volatile-literals. */
+    { static int st = -1; static uint32_t *lits; static int nl; static uint32_t lo, hi;
+      static uint8_t *seen;
+      if (st < 0) { st = 0; const char *fn = getenv("DCRECOMP_LITWATCH");
+          FILE *lf = fn ? fopen(fn, "r") : NULL;
+          if (lf) { char ln[64]; int cap = 1 << 16; lits = malloc(cap * 4);
+              while (fgets(ln, sizeof ln, lf)) { if (nl == cap) { cap *= 2; lits = realloc(lits, cap * 4); }
+                  lits[nl++] = (uint32_t)strtoul(ln, NULL, 0) & 0x1FFFFFFF; }
+              fclose(lf); seen = calloc(nl, 1);
+              if (nl) { lo = lits[0]; hi = lits[nl - 1]; st = 1; } } }
+      if (st == 1) { uint32_t a = addr & 0x1FFFFFFC;
+          if (a >= lo && a <= hi) { int l = 0, h = nl - 1;
+              while (l <= h) { int m = (l + h) / 2;
+                  if (lits[m] == a) { if (!seen[m]) { seen[m] = 1;
+                          printf("[LITWRITE] 0x%08X = 0x%08X\n", a | 0x80000000u, val); } break; }
+                  if (lits[m] < a) l = m + 1; else h = m - 1; } } } }
+
     { static int rl = -2; static uint32_t lo, hi;
       if (rl == -2) { const char *e = getenv("DCRECOMP_WATCHRANGE");
           if (e) { lo = (uint32_t)strtoul(e, NULL, 0); hi = lo + 0x20; rl = 1; }
@@ -253,6 +277,11 @@ void sh4_credit_elapsed_ms(uint32_t ms) {
 }
 
 uint64_t dc_aica_arm_instructions(void);   /* hal/dc_hardware.c */
+
+/* A guest longjmp unwound by a native longjmp (see the game's main.c) can leave
+ * an interrupt handler without returning through sh4_poll_irq, so the
+ * "inside a handler" flag would stay set and block every later interrupt. */
+void sh4_irq_reset_nesting(void) { g_in_irq = false; }
 
 void sh4_poll_irq(SH4CPU *cpu) {
     if (!g_hardware) return;
@@ -590,6 +619,11 @@ uint32_t sh4_get_ram_mask(void) {
 uint32_t sh4_get_dmac_reg(int idx) {
     if (!g_cpu_ref || idx < 0 || idx >= 17) return 0;
     return g_cpu_ref->dmac_regs[idx];
+}
+
+void sh4_set_dmac_reg(int idx, uint32_t val) {
+    if (!g_cpu_ref || idx < 0 || idx >= 17) return;
+    g_cpu_ref->dmac_regs[idx] = val;
 }
 
 void sh4_init_ex(SH4CPU *cpu, uint32_t ram_size) {

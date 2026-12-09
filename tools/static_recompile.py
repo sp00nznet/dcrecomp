@@ -1265,6 +1265,14 @@ class SH4Recompiler:
                 # rts and falls through into the next state on the caller's
                 # frame, which is how a scene that should run once loops.
                 slot_is_entry = not self._takes_delay_slot(offset, has_delay)
+                # A local branch that lands on the slot is the same situation:
+                # control arriving there runs the slot and carries on at slot+2,
+                # it must not run the branch. The label used to be put in front
+                # of the branch instead. (Border Down: a bf/s into the word after
+                # a literal pool whose last half-word decoded as `bsr`; the bsr
+                # then ran its target twice and unbalanced the stack.)
+                if delay_pc in local_labels and delay_pc != func_addr:
+                    slot_is_entry = True
                 if slot_is_entry and not (target == "rts" or "jmp" in code
                                           or "braf" in code or "rte" in code
                                           or ("bra" in code and "bsr" not in code)):
@@ -1290,8 +1298,35 @@ class SH4Recompiler:
                         local_labels.add(after)
                         offset += 2
                         continue
-                    # bt/s, bf/s: an inline copy plus the labelled one would run
-                    # the slot twice. Leave those alone until one shows up.
+                    if is_call:
+                        # Same, but the instruction after the slot starts the
+                        # next function: continue there through the dispatcher.
+                        CALL_FIXUPS.append(delay_pc)
+                        lines.append(f"    {code}" if target == "indirect" else f"    cpu->pr = 0x{delay_pc + 2:08X}u; /* bsr 0x{target:08X} */")
+                        lines.append(f"    {delay_code} /* delay slot (inline copy) */")
+                        if target == "indirect":
+                            lines.append(f"    sh4_call_indirect(cpu);")
+                        else:
+                            lines.append(f"    func_{target:08X}(cpu); /* bsr */")
+                        lines.append(f"    cpu->pc = 0x{after:08X}u; sh4_jump_indirect(cpu); return;")
+                        offset += 2
+                        continue
+                    # bt/s, bf/s: decide on T before the slot, run a copy of the
+                    # slot, branch, and otherwise jump over the labelled copy.
+                    if ("bt/s" in code or "bf/s" in code) and isinstance(target, int) \
+                            and after < self.offset_to_addr(func_end):
+                        CALL_FIXUPS.append(delay_pc)
+                        cond = "t" if "bt/s" in code else "!t"
+                        lines.append(f"    {{ int t = cpu->sr & SR_T;")
+                        lines.append(f"    {delay_code} /* delay slot (inline copy) */")
+                        if target in local_labels:
+                            lines.append(f"    if ({cond}) goto L_{target:08X}; }}")
+                        else:
+                            lines.append(f"    if ({cond}) {{ func_{target:08X}(cpu); return; }} }}")
+                        lines.append(f"    goto L_{after:08X};")
+                        local_labels.add(after)
+                        offset += 2
+                        continue
                     lines.append(f"    {code}")
                     offset += 2
                     continue

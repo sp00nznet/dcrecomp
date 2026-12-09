@@ -67,6 +67,8 @@ if(MSVC)
     # dbghelp resolves frame addresses to recompiled function names
     target_link_libraries(dcrecomp_core PUBLIC dbghelp)
     target_link_options(dcrecomp_core PUBLIC /DEBUG)
+elseif(WIN32)
+    target_link_libraries(dcrecomp_core PUBLIC dbghelp)
 endif()
 
 # Link SDL2/OpenGL

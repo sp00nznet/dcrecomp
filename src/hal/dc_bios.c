@@ -11,6 +11,7 @@
 #include "hal/dc_bios.h"
 #include "hal/dc_hardware.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* 128KB, the size of a Dreamcast's flash. Erased flash reads as 0xFF; starting
@@ -153,6 +154,7 @@ static int syscall_romfont(SH4CPU *cpu) {
 #define GDC_CMD_GETTOC2   19
 #define GDC_CMD_INIT      24
 #define GDC_CMD_GETSES    35
+#define GDC_CMD_GET_VERS  40
 
 #define GDC_SECTOR_SIZE   2048
 #define GDC_RAW_SECTOR    2352
@@ -237,8 +239,13 @@ static int gdc_read_sectors(SH4CPU *cpu, uint32_t lba, uint32_t count, uint32_t 
     return 0;
 }
 
+/* Bytes moved by the last read, reported back in GetCmdStat's stat[2]: Katana's
+ * gdFs compares it with what it asked for and fails the read when it is short. */
+static uint32_t g_gdc_last_bytes = 0;
+
 static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
     static int logged = 0;
+    g_gdc_last_bytes = 0;
     switch (cmd) {
     case GDC_CMD_PIOREAD:
     case GDC_CMD_DMAREAD: {
@@ -250,11 +257,12 @@ static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
           n++; sectors += count;
           if ((n % 200) == 0)
               printf("[BIOS] gdrom: %lu reads, %lu sectors (%lu KB)\n", n, sectors, sectors * 2); }
-        if (logged < 8) {
+        if (logged < 8 || getenv("DCRECOMP_GDTRACE")) {
             logged++;
             printf("[BIOS] gdrom read: lba %u x%u -> 0x%08X\n", lba, count, dest);
         }
         int r = gdc_read_sectors(cpu, lba, count, dest);
+        g_gdc_last_bytes = count * GDC_SECTOR_SIZE;
         if (gdc_sectors_read) {
             sh4_credit_elapsed_ms(gdc_sectors_read * 1000u / GDC_SECTORS_PER_SECOND);
             gdc_sectors_read = 0;
@@ -263,6 +271,14 @@ static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
     }
     case GDC_CMD_INIT:
         return 0;
+    case GDC_CMD_GET_VERS: {
+        /* Cadena de version del firmware del lector, como la devuelve un DC real. */
+        static const char vers[] = "GDC Version 1.10 1999-03-31";
+        uint32_t out = param ? sh4_read32(cpu, param) : 0;
+        if (out)
+            for (uint32_t i = 0; i < sizeof vers; i++) sh4_write8(cpu, out + i, (uint8_t)vers[i]);
+        return 0;
+    }
     case GDC_CMD_GETTOC:
     case GDC_CMD_GETTOC2:
         /* A TOC the game can parse: one data track starting where ours does. */
@@ -272,7 +288,19 @@ static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
                 for (int i = 0; i < 99; i++)
                     sh4_write32(cpu, out + i * 4, 0xFFFFFFFFu);
                 sh4_write32(cpu, out + 0, 0x41000000u | g_disc_start_lba);
-                sh4_write32(cpu, out + 99 * 4, 0x41000000u | g_disc_start_lba);
+                /* On a GD-ROM the high-density area starts at track 3, and
+                 * Katana's gdFs mounts it from that entry (index 2): it checks
+                 * that track 3 starts at FAD 45150 and fails the mount (-51)
+                 * otherwise. First/last track numbers sit in bits 16-23. */
+                sh4_write32(cpu, out + 2 * 4, 0x41000000u | g_disc_start_lba);
+                sh4_write32(cpu, out + 99 * 4, 0x41030000u);
+                sh4_write32(cpu, out + 100 * 4, 0x41030000u);
+                {   uint32_t end = g_disc_start_lba;
+                    for (int t = 0; t < g_track_count; t++) {
+                        uint32_t e = g_tracks[t].start_lba + g_tracks[t].sectors;
+                        if (e > end) end = e;
+                    }
+                    sh4_write32(cpu, out + 101 * 4, 0x41000000u | end); }
             }
         }
         return 0;
@@ -286,6 +314,8 @@ static int gdc_exec(SH4CPU *cpu, uint32_t cmd, uint32_t param) {
 }
 
 static int syscall_gdrom(SH4CPU *cpu) {
+    { static int tr = -1; if (tr < 0) tr = getenv("DCRECOMP_GDTRACE") ? 1 : 0;
+      if (tr) printf("[GDTRACE] fn=%u r4=0x%08X r5=0x%08X pr=0x%08X\n", cpu->r[7], cpu->r[4], cpu->r[5], cpu->pr); }
     switch (cpu->r[7]) {
     case 0: {   /* ReqCmd(cmd, param) -> request id, 0 on refusal */
         static int reqlog = 0;
@@ -318,9 +348,15 @@ static int syscall_gdrom(SH4CPU *cpu) {
             g_gdc_reported_id = cpu->r[4];
             return 1;   /* PROCESSING */
         }
+        if (cpu->r[5] && cpu->r[4] == g_gdc_last_id)
+            sh4_write32(cpu, cpu->r[5] + 8, g_gdc_last_bytes);
         return 2;   /* COMPLETED */
     }
     case 2:     /* ExecServer - nothing to advance, we finish synchronously */
+        return 0;
+    case 5:     /* GD-ROM interrupt service (Katana's gdc library chains it into
+                 * its IRQ handler): acknowledge the drive's interrupt. */
+        dc_gdrom_ack(sh4_get_hardware());
         return 0;
     case 3:     /* InitSystem */
         g_gdc_next_id = 1;

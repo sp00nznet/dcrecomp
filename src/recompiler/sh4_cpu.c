@@ -1252,6 +1252,26 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
     uint32_t qacr = cpu->qacr[sq_idx];
     uint32_t dest = (((qacr >> 2) & 7) << 26) | (addr & 0x03FFFFE0);
 
+    /* With the MMU on (MMUCR.AT), QACR is not used: the store queue address is
+     * translated through the UTLB like any other. Games map the SQ area onto
+     * RAM to use it as a fast copy engine and onto the TA FIFO for geometry
+     * (Border Down: 0xE0000000 -> RAM, 0xE1000000 -> TA, 1 MB pages). Using
+     * QACR there sent RAM copies to the TA and vice versa. */
+    if (cpu->mmucr & 1) {
+        for (int i = 0; i < 64; i++) {
+            uint32_t ea = cpu->utlb_addr[i];
+            if (!(ea & 0x100)) continue;
+            uint32_t ed = cpu->utlb_data1[i];
+            int sz = ((ed >> 6) & 2) | ((ed >> 4) & 1);
+            uint32_t mask = sz == 0 ? 0xFFFFFC00 : sz == 1 ? 0xFFFFF000 :
+                            sz == 2 ? 0xFFFF0000 : 0xFFF00000;
+            if ((addr & mask) == (ea & mask)) {
+                dest = ((ed & 0x1FFFFC00) | (addr & ~mask)) & ~31u;
+                break;
+            }
+        }
+    }
+
     if (dest >= 0x10000000 && dest < 0x10800000) {
         pvr2_ta_write(cpu->sq[sq_idx]);
     } else if (dest >= DC_VRAM_BASE && dest < DC_VRAM_BASE + DC_VRAM_SIZE) {

@@ -476,6 +476,7 @@ uint8_t *sh4_get_ram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->ram : NULL;
 }
 
+void dcrecomp_dump_calltrace(int count);
 uint32_t g_vram_page_gen[0x800000u >> SH4_VRAM_PAGE_SHIFT];
 uint32_t g_vram_gen;
 
@@ -936,6 +937,18 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
      * sound init, and it is the same starvation Crazy Taxi's init sits in. */
     if ((g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if ((g_read_seq & 0x3FFFFF) == 0) {
+        /* Stall watchdog: no frame for 3 s means the game is stuck in a loop;
+         * say where, once per stall. */
+        { static int last_fc = -1, dumped = 0; static uint64_t since = 0;
+          uint64_t now = platform_get_ticks_ms();
+          int fc = dc_hw_frame_count();
+          if (fc != last_fc) { last_fc = fc; since = now; dumped = 0; }
+          else if (fc > 0 && !dumped && now - since > 3000) {
+              dumped = 1;
+              printf("[WATCHDOG] no frame for %llu ms (frame %d, pc=0x%08X pr=0x%08X sr=0x%08X)\n",
+                     (unsigned long long)(now - since), fc, cpu->pc, cpu->pr, cpu->sr);
+              dcrecomp_dump_calltrace(160);
+          } }
         printf("[HEARTBEAT] t=%llums arm7=%lluk read32 #%uM addr=0x%08X pc=0x%08X pr=0x%08X sr=0x%08X irq=%llu reent=%llu masked=%llu\n",
                (unsigned long long)platform_get_ticks_ms(),
                (unsigned long long)(dc_aica_arm_instructions() / 1000),

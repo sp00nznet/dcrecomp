@@ -964,6 +964,11 @@ uint32_t dc_hw_get_istext(DCHardware *hw) {
     return hw ? hw->sb_istext : 0;
 }
 
+int dc_hw_frame_count(void) {
+    DCHardware *hw = sh4_get_hardware();
+    return hw ? hw->frame_count : 0;
+}
+
 uint32_t dc_hw_peek_reg(uint32_t addr) {
     DCHardware *hw = sh4_get_hardware();
     if (!hw || addr < 0x005F6800 || addr >= 0x005FA000) return 0;

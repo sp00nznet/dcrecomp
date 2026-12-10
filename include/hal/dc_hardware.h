@@ -178,6 +178,8 @@ void dc_pvr_end_list(DCHardware *hw);
 void dc_hw_raise_istnrm(int bit);
 /* Raw value of a Holly register (0x005F6800-0x005F9FFF), e.g. palette RAM. */
 uint32_t dc_hw_peek_reg(uint32_t addr);
+/* STARTRENDERs so far. */
+int dc_hw_frame_count(void);
 
 /* Pending SB_ISTNRM bits, without counting as a read of the register. */
 uint32_t dc_hw_get_istnrm(DCHardware *hw);

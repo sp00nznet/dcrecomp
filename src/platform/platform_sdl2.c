@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #include <time.h>
@@ -144,7 +145,12 @@ int platform_init(int width, int height, const char *title) {
         return -1;
     }
 
-    SDL_GL_SetSwapInterval(1); /* VSync */
+    /* No VSync. The emulated machine paces itself: VBlank comes from the
+     * wall clock, and the game waits for it. Waiting for the display's own
+     * vblank on top of that means two clocks, and a frame that runs a little
+     * past 16.7 ms then waits for the next display refresh - 60 fps halves to
+     * 30. DCRECOMP_VSYNC=1 turns it back on. */
+    SDL_GL_SetSwapInterval(getenv("DCRECOMP_VSYNC") ? 1 : 0);
 
     printf("[PLATFORM] SDL2 initialized: %dx%d\n", width, height);
     return 0;

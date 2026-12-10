@@ -1,3 +1,9 @@
+#include <stdlib.h>
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
+#include <unistd.h>
+#endif
 /**
  * SDL2 Platform Layer
  *
@@ -103,6 +109,10 @@ void platform_sleep_ms(uint32_t ms) {
 #endif
 }
 
+void platform_audio_push(const int16_t *lr, int frames) { (void)lr; (void)frames; }
+void platform_quit(void) { fflush(stdout); exit(0); }
+int  platform_audio_queued_frames(void) { return 0; }
+
 #else /* HAS_SDL2 */
 
 #include <SDL.h>
@@ -111,6 +121,9 @@ void platform_sleep_ms(uint32_t ms) {
 static SDL_Window *g_window = NULL;
 static SDL_GLContext g_gl_context = NULL;
 static bool g_running = true;
+static SDL_AudioDeviceID g_audio_dev;
+static uint64_t g_title_reset;
+static char g_title[128] = "Border Down";
 
 int platform_init(int width, int height, const char *title) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
@@ -123,6 +136,7 @@ int platform_init(int width, int height, const char *title) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
+    snprintf(g_title, sizeof g_title, "%s", title);
     g_window = SDL_CreateWindow(title,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         width, height,
@@ -139,7 +153,12 @@ int platform_init(int width, int height, const char *title) {
         return -1;
     }
 
-    SDL_GL_SetSwapInterval(1); /* VSync */
+    /* No VSync. The emulated machine paces itself: VBlank comes from the
+     * wall clock, and the game waits for it. Waiting for the display's own
+     * vblank on top of that means two clocks, and a frame that runs a little
+     * past 16.7 ms then waits for the next display refresh - 60 fps halves to
+     * 30. DCRECOMP_VSYNC=1 turns it back on. */
+    SDL_GL_SetSwapInterval(getenv("DCRECOMP_VSYNC") ? 1 : 0);
 
     printf("[PLATFORM] SDL2 initialized: %dx%d\n", width, height);
     return 0;
@@ -152,12 +171,28 @@ void platform_shutdown(void) {
     printf("[PLATFORM] SDL2 shutdown\n");
 }
 
+/* Leave cleanly: stop the sound, close the window, flush the log. The game
+ * itself has nothing to save; nothing it runs needs unwinding. */
+void platform_quit(void) {
+    printf("[PLATFORM] quit requested\n");
+    fflush(stdout); fflush(stderr);
+    if (g_audio_dev) { SDL_PauseAudioDevice(g_audio_dev, 1); SDL_CloseAudioDevice(g_audio_dev); }
+    if (g_gl_context) SDL_GL_DeleteContext(g_gl_context);
+    if (g_window) SDL_DestroyWindow(g_window);
+    SDL_Quit();
+    exit(0);
+}
+
 bool platform_poll_events(DCHardware *hw) {
     SDL_Event event;
+    if (g_title_reset && SDL_GetTicks64() > g_title_reset) {
+        g_title_reset = 0;
+        if (g_window) SDL_SetWindowTitle(g_window, g_title);
+    }
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
         case SDL_QUIT:
-            g_running = false;
+            platform_quit();
             break;
 
         case SDL_KEYDOWN:
@@ -166,6 +201,24 @@ bool platform_poll_events(DCHardware *hw) {
             if (!ctrl) break;
             bool pressed = (event.type == SDL_KEYDOWN);
             uint32_t bit = 0;
+
+            /* Emulator keys, on press only: Esc quits, F11 / Alt+Enter toggle
+             * fullscreen, F12 logs the sound channels. */
+            if (pressed && !event.key.repeat) {
+                SDL_Keycode k = event.key.keysym.sym;
+                if (k == SDLK_ESCAPE) platform_quit();
+                if (k == SDLK_F11 || (k == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT))) {
+                    Uint32 fs = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+                    SDL_SetWindowFullscreen(g_window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    break;
+                }
+                if (k == SDLK_F12) {
+                    dc_aica_dump_channels();
+                    SDL_SetWindowTitle(g_window, "Border Down  -  canales de audio anotados en el log");
+                    g_title_reset = SDL_GetTicks64() + 2000;
+                    break;
+                }
+            }
 
             switch (event.key.keysym.sym) {
             case SDLK_UP:     bit = CONT_DPAD_UP; break;
@@ -218,6 +271,144 @@ uint64_t platform_get_ticks_us(void) {
 
 void platform_sleep_ms(uint32_t ms) {
     SDL_Delay(ms);
+}
+
+/* Audio: a ring buffer between the emulated sample clock (producer) and the
+ * sound card (SDL callback, consumer). The two clocks run at the same nominal
+ * rate, but the producer comes in bursts - a stall in the game, a long frame -
+ * so the ring is kept near a small target: anything beyond the ceiling is
+ * dropped as it arrives (that is latency nobody wants), and an underrun
+ * repeats the last frame instead of dropping to zero, which would click.
+ * SDL_QueueAudio had neither: a burst parked a fifth of a second of sound in
+ * the queue for good, and its overflow guard threw whole chunks away. */
+#define AUD_RING   16384                 /* frames, power of two */
+/* Defaults; DCRECOMP_AUDIO_LATENCY (ms) moves the target, the ceiling is
+ * twice it. */
+static int AUD_TARGET = 1536;            /* ~35 ms */
+static int AUD_CEIL   = 3072;            /* ~70 ms */
+static int16_t g_ring[AUD_RING * 2];
+static SDL_atomic_t g_wr, g_rd;          /* frame counters, wrap freely */
+static int16_t g_last[2];
+static int g_audio_state;   /* 0 = not tried, 1 = open, -1 = unavailable */
+static unsigned g_underruns, g_dropped, g_pushed, g_consumed;
+
+/* The consumer reads with a fractional step that leans on the fill level:
+ * a little faster when the ring is fuller than the target, a little slower
+ * when emptier (at most 0.5%, inaudible). That absorbs the drift between the
+ * emulated clock and the card's. After an underrun it waits for the ring to
+ * refill to the target before playing again, rather than limping along a few
+ * frames at a time - which is what crackled: the producer delivers in small
+ * pieces and the card asks for 512 frames at once. */
+static int g_buffering = 1;
+static double g_rpos;                     /* fractional read offset, 0..1 */
+
+static void SDLCALL audio_cb(void *ud, Uint8 *stream, int len) {
+    (void)ud;
+    int16_t *out = (int16_t *)stream;
+    int frames = len / 4;
+    int rd = SDL_AtomicGet(&g_rd), wr = SDL_AtomicGet(&g_wr);
+    int avail = wr - rd;
+    g_consumed += (unsigned)frames;
+    if (g_buffering && avail < AUD_TARGET) {
+        for (int i = 0; i < frames; i++) {
+            g_last[0] = (int16_t)(g_last[0] * 31 / 32); g_last[1] = (int16_t)(g_last[1] * 31 / 32);
+            out[2 * i] = g_last[0]; out[2 * i + 1] = g_last[1];
+        }
+        return;
+    }
+    g_buffering = 0;
+    double step = 1.0 + (double)(avail - AUD_TARGET) / (AUD_TARGET * 40.0);
+    if (step < 0.995) step = 0.995; else if (step > 1.005) step = 1.005;
+    double p = g_rpos;
+    int i = 0;
+    for (; i < frames; i++) {
+        int ip = (int)p;
+        if (ip + 1 >= avail) break;
+        double f = p - ip;
+        int k0 = ((rd + ip) & (AUD_RING - 1)) * 2, k1 = ((rd + ip + 1) & (AUD_RING - 1)) * 2;
+        out[2 * i]     = (int16_t)(g_ring[k0]     + (g_ring[k1]     - g_ring[k0])     * f);
+        out[2 * i + 1] = (int16_t)(g_ring[k0 + 1] + (g_ring[k1 + 1] - g_ring[k0 + 1]) * f);
+        p += step;
+    }
+    if (i > 0) { g_last[0] = out[2 * i - 2]; g_last[1] = out[2 * i - 1]; }
+    if (i < frames) {                             /* ran dry: fade, then rebuffer */
+        g_underruns++;
+        g_buffering = 1;
+        for (; i < frames; i++) {
+            g_last[0] = (int16_t)(g_last[0] * 31 / 32); g_last[1] = (int16_t)(g_last[1] * 31 / 32);
+            out[2 * i] = g_last[0]; out[2 * i + 1] = g_last[1];
+        }
+    }
+    int used = (int)p;
+    if (used > avail) used = avail;
+    g_rpos = p - used;
+    SDL_AtomicSet(&g_rd, rd + used);
+}
+
+static int audio_open(void) {
+    if (g_audio_state) return g_audio_state > 0;
+    g_audio_state = -1;
+    if (getenv("DCRECOMP_NO_AUDIO")) return 0;
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = 44100;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    { const char *e = getenv("DCRECOMP_AUDIO_BUFFER");
+      int b = e ? atoi(e) : 512;
+      if (b < 64) b = 64; if (b > 8192) b = 8192;
+      want.samples = (Uint16)b; }
+    { const char *e = getenv("DCRECOMP_AUDIO_LATENCY");
+      if (e && atoi(e) > 0) {
+          int ms = atoi(e); if (ms > 300) ms = 300;
+          AUD_TARGET = 441 * ms / 10; AUD_CEIL = AUD_TARGET * 2;
+          if (AUD_CEIL > AUD_RING - 1024) AUD_CEIL = AUD_RING - 1024;
+      } }
+    want.callback = audio_cb;
+    g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!g_audio_dev) {
+        printf("[AUDIO] no output device: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_PauseAudioDevice(g_audio_dev, 0);
+    g_audio_state = 1;
+    printf("[AUDIO] output open: driver %s, %d Hz, %d ch, buffer %d, target %d frames\n",
+           SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+           have.freq, have.channels, have.samples, AUD_TARGET);
+    return 1;
+}
+
+void platform_audio_push(const int16_t *lr, int frames) {
+    if (!audio_open() || frames <= 0) return;
+    g_pushed += (unsigned)frames;
+    int wr = SDL_AtomicGet(&g_wr), rd = SDL_AtomicGet(&g_rd);
+    int fill = wr - rd;
+    if (fill > AUD_CEIL) {                        /* too far ahead: drop to target */
+        g_dropped += (unsigned)frames;
+        if (fill - frames < AUD_TARGET) { int keep = AUD_TARGET - (fill - frames); lr += 2 * (frames - keep); frames = keep; }
+        else return;
+    }
+    for (int i = 0; i < frames; i++) {
+        int k = ((wr + i) & (AUD_RING - 1)) * 2;
+        g_ring[k] = lr[2 * i]; g_ring[k + 1] = lr[2 * i + 1];
+    }
+    SDL_AtomicSet(&g_wr, wr + frames);
+    /* DCRECOMP_AUDIODUMP=1: write the playing channels to the log every 6 s. */
+    { static int on = -1; static uint64_t td;
+      if (on < 0) on = getenv("DCRECOMP_AUDIODUMP") ? 1 : 0;
+      uint64_t now = SDL_GetTicks64();
+      if (on && now - td > 6000) { td = now; dc_aica_dump_channels(); } }
+    { static uint64_t t0; uint64_t now = SDL_GetTicks64();
+      if (!t0) t0 = now;
+      if (getenv("DCRECOMP_AUDIOLOG") && now - t0 > 2000) {
+          t0 = now;
+          { extern unsigned g_clipped; extern uint64_t g_mix_max_gap_us; printf("[AUDIO] fill %d frames, underruns %u, dropped %u, pushed %u, consumed %u, clipped %u, max gap %llu ms\n", wr + frames - SDL_AtomicGet(&g_rd), g_underruns, g_dropped, g_pushed, g_consumed, g_clipped, (unsigned long long)(g_mix_max_gap_us / 1000)); g_mix_max_gap_us = 0; }
+      } }
+}
+
+int platform_audio_queued_frames(void) {
+    if (g_audio_state <= 0) return 0;
+    return SDL_AtomicGet(&g_wr) - SDL_AtomicGet(&g_rd);
 }
 
 #endif /* HAS_SDL2 */

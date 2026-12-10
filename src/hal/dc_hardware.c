@@ -12,6 +12,7 @@
 #include "platform/platform.h"
 #include <stdlib.h>
 #include <string.h>
+#include "hal/aica_mix.h"
 #include <stdio.h>
 
 /* Internal hardware state */
@@ -55,6 +56,37 @@ static inline uint32_t hw_reg_idx(uint32_t addr) {
     if (addr >= 0x005F6800 && addr < 0x005FA000)
         return (addr - 0x005F6800) / 4;
     return 0;
+}
+
+
+/* Scripted input for headless runs: DCRECOMP_INPUT="START@120-125,A@300-305"
+ * holds a button on controller 0 from the first frame to the last (inclusive,
+ * counted in STARTRENDERs). Names: A B X Y C Z D START UP DOWN LEFT RIGHT. */
+static void apply_input_script(DCHardware *hw) {
+    static int parsed = 0, n = 0;
+    static struct { uint32_t bit; int from, to; } ev[64];
+    if (!parsed) {
+        parsed = 1;
+        const char *e = getenv("DCRECOMP_INPUT");
+        static const struct { const char *name; uint32_t bit; } names[] = {
+            {"A",CONT_A},{"B",CONT_B},{"X",CONT_X},{"Y",CONT_Y},{"C",CONT_C},
+            {"Z",CONT_Z},{"D",CONT_D},{"START",CONT_START},{"UP",CONT_DPAD_UP},
+            {"DOWN",CONT_DPAD_DOWN},{"LEFT",CONT_DPAD_LEFT},{"RIGHT",CONT_DPAD_RIGHT}};
+        while (e && *e && n < 64) {
+            char nm[16]; int a = 0, b = 0, used = 0;
+            if (sscanf(e, "%15[A-Z]@%d-%d%n", nm, &a, &b, &used) < 3 || !used) break;
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+                if (!strcmp(nm, names[i].name)) { ev[n].bit = names[i].bit; ev[n].from = a; ev[n].to = b; n++; }
+            e += used; if (*e == ',') e++;
+        }
+        if (n) printf("[INPUT] %d scripted presses\n", n);
+    }
+    if (!n) return;
+    MapleController *c = &hw->controllers[0];
+    for (int i = 0; i < n; i++) {
+        if (hw->frame_count == ev[i].from) { c->buttons &= ~ev[i].bit; printf("[INPUT] frame %d press 0x%X\n", hw->frame_count, ev[i].bit); }
+        if (hw->frame_count == ev[i].to + 1) c->buttons |= ev[i].bit;
+    }
 }
 
 DCHardware* dc_hw_init(void) {
@@ -437,12 +469,13 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
     case PVR_STARTRENDER:
         hw->pvr_rendering = true;
         hw->frame_count++;
-        if (hw->frame_count <= 3) {
+        { static int fl = -1; if (fl < 0) fl = getenv("DCRECOMP_FRAMELOG") ? 1 : 0;
+        if (hw->frame_count <= 3 || fl) {
             int pkts, verts, polys;
             pvr2_ta_get_stats(&pkts, &verts, &polys);
             printf("[PVR] STARTRENDER frame %d: %d packets, %d verts, %d polys\n",
                    hw->frame_count, pkts, verts, polys);
-        }
+        } }
         /* Render submitted geometry via OpenGL */
         { static int skip = -1; if (skip < 0) skip = getenv("DCRECOMP_NO_RENDER") ? 1 : 0;
           if (!skip) pvr2_render_frame(); }
@@ -465,6 +498,15 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         pvr2_ta_reset();
         /* Poll input events to keep window responsive */
         platform_poll_events(hw);
+        apply_input_script(hw);
+        /* DCRECOMP_AICADUMP_FRAME=N[:path]: write sound RAM at frame N. */
+        { static int want = -2; static const char *path;
+          if (want == -2) { const char *e = getenv("DCRECOMP_AICADUMP_FRAME"); want = e ? atoi(e) : -1;
+                            path = e && strchr(e, ':') ? strchr(e, ':') + 1 : "aica_dump.bin"; }
+          if (want > 0 && hw->frame_count == want) {
+              FILE *f = fopen(path, "wb");
+              if (f) { fwrite(sh4_get_aica_ram_ptr(), 1, 2 * 1024 * 1024, f); fclose(f);
+                       printf("[AICA] sound RAM written to %s at frame %d\n", path, want); } } }
         /* Signal render complete via interrupt */
         { static unsigned frames = 0; static uint64_t t0 = 0;
           uint64_t now = platform_get_ticks_ms();
@@ -561,7 +603,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             uint32_t copy_len = c2d_len;
                             if (vram_offset + copy_len > DC_VRAM_SIZE)
                                 copy_len = DC_VRAM_SIZE - vram_offset;
-                            memcpy(vram + vram_offset, ram + src_offset, copy_len);
+                            memcpy(vram + vram_offset, ram + src_offset, copy_len); sh4_vram_dirty(vram_offset, copy_len);
                             if (ch2_log <= 20)
                                 printf("[CH2-DMA] Texture upload: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);
@@ -574,7 +616,7 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
                             uint32_t copy_len = c2d_len;
                             if (vram_offset + copy_len > DC_VRAM_SIZE)
                                 copy_len = DC_VRAM_SIZE - vram_offset;
-                            memcpy(vram + vram_offset, ram + src_offset, copy_len);
+                            memcpy(vram + vram_offset, ram + src_offset, copy_len); sh4_vram_dirty(vram_offset, copy_len);
                             if (ch2_log <= 20)
                                 printf("[CH2-DMA] Direct VRAM: %u bytes to VRAM[0x%06X]\n",
                                        copy_len, vram_offset);
@@ -592,6 +634,12 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
             hw->hw_regs[hw_reg_idx(SB_C2DLEN)] = 0;
             hw->sb_istnrm |= (1 << 19); /* CH2-DMA complete interrupt */
             hw->hw_regs[hw_reg_idx(SB_C2DST)] = 0;
+            /* The SH-4 side of the transfer finishes too: DMAC channel 2 has
+             * moved everything (DMATCR2 = 0) and flags Transfer End in CHCR2.
+             * Kamui's completion handler clears TE, and libraries that poll
+             * the DMAC instead of waiting for the interrupt look at both. */
+            sh4_set_dmac_reg(10, 0);                                   /* DMATCR2 */
+            sh4_set_dmac_reg(11, sh4_get_dmac_reg(11) | 2u);           /* CHCR2.TE */
         }
         break;
 
@@ -776,22 +824,40 @@ static uint32_t *aica_reg(uint32_t off) {
  * A period can be as short as 44 samples, so catching up across a long gap
  * means several overflows; the driver only sees one interrupt for them, which
  * is what the hardware would do too - SCIPD is a bit, not a count. */
+uint64_t g_mix_max_gap_us;   /* longest gap between mixer updates, for the audio log */
+
 static void aica_advance_timer_a(void) {
     static uint64_t last_us;
-    static uint32_t frac_us;
+    static uint64_t acc;      /* microseconds x 441, not yet turned into samples */
 
     uint64_t now_us = platform_get_ticks_us();
     if (!last_us) { last_us = now_us; return; }
 
-    uint64_t elapsed = now_us - last_us + frac_us;
-    uint32_t samples = (uint32_t)(elapsed * 441 / 10000);   /* 44.1 per ms */
+    /* Keep the remainder in sample units. Converting it back to microseconds
+     * with integer division (10000/441 = 22, not 22.68) dropped a little time
+     * on every call; called every few microseconds, the clock ran ~3% fast and
+     * the audio ring had to throw the surplus away - an audible click each
+     * time. */
+    { uint64_t gap = now_us - last_us; if (gap > g_mix_max_gap_us) g_mix_max_gap_us = gap; }
+    acc += (now_us - last_us) * 441;
+    last_us = now_us;
+    uint32_t samples = (uint32_t)(acc / 10000);
     if (!samples)
         return;
-    frac_us = (uint32_t)(elapsed - (uint64_t)samples * 10000 / 441);
-    last_us = now_us;
+    acc -= (uint64_t)samples * 10000;
+    /* The channels play off the same sample clock. A long gap (a breakpoint,
+     * a stall) is not worth more than a second; the audio ring drops what
+     * would put it too far ahead anyway. */
+    aica_mix_generate(g_aica_regs, samples > 44100 ? 44100 : (int)samples);
 
     uint32_t *ta = aica_reg(AICA_TIMER_A);
-    uint32_t count = (*ta & 0xFF) + (samples >> ((*ta >> 8) & 7));
+    /* Prescaler remainder carried too, for the same reason. */
+    static uint32_t pre_acc;
+    int ps = (*ta >> 8) & 7;
+    pre_acc += samples;
+    uint32_t ticks = pre_acc >> ps;
+    pre_acc &= (1u << ps) - 1;
+    uint32_t count = (*ta & 0xFF) + ticks;
     if (count > 0xFF) {
         g_timer_a_fires++;
         *aica_reg(AICA_SCIPD) |= 1u << AICA_INT_TIMER_A;
@@ -827,6 +893,8 @@ uint32_t dc_aica_reg_read(uint32_t off) {
     off &= AICA_REG_SIZE - 1;
     if (off == AICA_INTREQ)
         return aica_int_level();
+    if (off == 0x2810 || off == 0x2814)
+        return aica_mix_monitor_read(g_aica_regs, off);
     return g_aica_regs[off / 4];
 }
 
@@ -871,6 +939,12 @@ void dc_aica_reg_write(uint32_t off, uint32_t val) {
     }
     uint32_t prev = g_aica_regs[off / 4];
     g_aica_regs[off / 4] = val;
+    /* KYONEX (bit 15 of any channel's first word) applies every channel's
+     * KYONB at once; it is a trigger, not state. */
+    if (off < 0x2000 && (off & 0x7F) == 0 && (val & 0x8000)) {
+        g_aica_regs[off / 4] = val & ~0x8000u;
+        aica_mix_keyonex(g_aica_regs);
+    }
 
     if (off == AICA_ARM_RESET_OFF && (prev & 1) && !(val & 1)) {
         /* Released. The driver the game uploaded into sound RAM starts running
@@ -917,12 +991,25 @@ void dc_aica_reg_write(uint32_t off, uint32_t val) {
     }
 }
 
+void dc_aica_dump_channels(void) { aica_mix_dump(g_aica_regs); }
+
 uint32_t dc_hw_get_istnrm(DCHardware *hw) {
     return hw ? hw->sb_istnrm : 0;
 }
 
 uint32_t dc_hw_get_istext(DCHardware *hw) {
     return hw ? hw->sb_istext : 0;
+}
+
+int dc_hw_frame_count(void) {
+    DCHardware *hw = sh4_get_hardware();
+    return hw ? hw->frame_count : 0;
+}
+
+uint32_t dc_hw_peek_reg(uint32_t addr) {
+    DCHardware *hw = sh4_get_hardware();
+    if (!hw || addr < 0x005F6800 || addr >= 0x005FA000) return 0;
+    return hw->hw_regs[hw_reg_idx(addr)];
 }
 
 void dc_hw_raise_istnrm(int bit) {
@@ -1285,6 +1372,17 @@ void dc_gdrom_signal_complete(DCHardware *hw) {
     hw->sb_istext |= 1u;          /* external: GD-ROM */
     hw->sb_istnrm |= (1u << 30);  /* summary bit for external interrupts */
     hw->sb_istnrm |= (1u << 14);  /* G1 DMA end - how a DMAREAD finishes */
+}
+
+/* What the BIOS's GD-ROM interrupt service does on hardware: reading the
+ * drive's status register drops its interrupt line. With the BIOS emulated at
+ * the syscall level nothing reads that register, so the line stayed up and the
+ * game's handler ran tens of thousands of times a second. */
+void dc_gdrom_ack(DCHardware *hw) {
+    if (!hw) return;
+    hw->sb_istext &= ~1u;
+    hw->sb_istnrm &= ~(1u << 14);
+    if (!hw->sb_istext) hw->sb_istnrm &= ~(1u << 30);
 }
 
 /* The AICA signals the SH-4 the same way the drive does: an external

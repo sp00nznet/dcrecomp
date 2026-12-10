@@ -36,6 +36,8 @@ static struct {
 
     /* Triangle buffers per list type */
     PVR2TriList lists[PVR2_NUM_LISTS];
+    PVR2Batch *batches[PVR2_NUM_LISTS];
+    int nbatches[PVR2_NUM_LISTS];
 
     /* Statistics */
     int total_vertices;
@@ -64,7 +66,25 @@ static void emit_triangle_vertex(const PVR2RenderVertex *v) {
     PVR2TriList *tl = &g_ta.lists[list];
     if (tl->count >= tl->capacity) return;
 
+    int nb = g_ta.nbatches[list];
+    PVR2Batch *b = nb ? &g_ta.batches[list][nb - 1] : NULL;
+    if (!b || b->pcw != g_ta.pcw || b->isp != g_ta.isp || b->tsp != g_ta.tsp ||
+        b->tcw != g_ta.tcw || b->start + b->count != tl->count) {
+        if (nb >= PVR2_MAX_BATCHES) return;
+        b = &g_ta.batches[list][nb];
+        g_ta.nbatches[list] = nb + 1;
+        b->start = tl->count; b->count = 0;
+        b->pcw = g_ta.pcw; b->isp = g_ta.isp; b->tsp = g_ta.tsp; b->tcw = g_ta.tcw;
+    }
     tl->vertices[tl->count++] = *v;
+    b->count++;
+}
+
+/* 16-bit UVs are the top halves of the two floats. */
+static void unpack_uv16(uint32_t w, float *u, float *v) {
+    union { uint32_t u; float f; } c;
+    c.u = w & 0xFFFF0000u; *u = c.f;
+    c.u = w << 16;         *v = c.f;
 }
 
 static void process_strip_vertex(const PVR2RenderVertex *v, int end_of_strip) {
@@ -262,8 +282,7 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[1]; v.x = c.f;
         c.u = data[2]; v.y = c.f;
         c.u = data[3]; v.z = c.f;
-        /* 16-bit UV packed in data[4] - skip for now */
-        v.u = 0; v.v = 0;
+        unpack_uv16(data[4], &v.u, &v.v);
         unpack_color(data[6], &v.r, &v.g, &v.b, &v.a);
         break;
 
@@ -274,6 +293,17 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[4]; v.u = c.f;
         c.u = data[5]; v.v = c.f;
         /* Colors in second 32 bytes (data[8..11]) */
+        c.u = data[8];  v.a = c.f;
+        c.u = data[9];  v.r = c.f;
+        c.u = data[10]; v.g = c.f;
+        c.u = data[11]; v.b = c.f;
+        break;
+
+    case 6: /* Textured, float RGBA, 16-bit UV (64-byte) */
+        c.u = data[1]; v.x = c.f;
+        c.u = data[2]; v.y = c.f;
+        c.u = data[3]; v.z = c.f;
+        unpack_uv16(data[4], &v.u, &v.v);
         c.u = data[8];  v.a = c.f;
         c.u = data[9];  v.r = c.f;
         c.u = data[10]; v.g = c.f;
@@ -299,7 +329,7 @@ static void ta_process_vertex(const uint32_t *data) {
         c.u = data[1]; v.x = c.f;
         c.u = data[2]; v.y = c.f;
         c.u = data[3]; v.z = c.f;
-        v.u = 0; v.v = 0;
+        unpack_uv16(data[4], &v.u, &v.v);
         c.u = data[6]; {
             float intensity = c.f;
             v.r = g_ta.face_r * intensity;
@@ -321,6 +351,13 @@ static void ta_process_vertex(const uint32_t *data) {
             c.u = data[off[k][1]]; q[k].y = c.f;
             c.u = data[off[k][2]]; q[k].z = c.f;
             unpack_color(g_ta.sprite_color, &q[k].r, &q[k].g, &q[k].b, &q[k].a);
+        }
+        if (g_ta.vert_type == 16) {
+            unpack_uv16(data[13], &q[0].u, &q[0].v);
+            unpack_uv16(data[14], &q[1].u, &q[1].v);
+            unpack_uv16(data[15], &q[2].u, &q[2].v);
+            q[3].u = q[0].u + q[2].u - q[1].u;
+            q[3].v = q[0].v + q[2].v - q[1].v;
         }
         /* Two triangles, sharing the A-C diagonal. */
         emit_triangle_vertex(&q[0]); emit_triangle_vertex(&q[1]);
@@ -352,6 +389,15 @@ static void ta_process_vertex(const uint32_t *data) {
  * usable list type of its own, so the interrupt it raises is the one for
  * whatever list the polygons before it belonged to. */
 static int open_list = 0;
+/* Polygons since the last End Of List, and the lists already closed since the
+ * last TA_LIST_INIT/STARTRENDER. Kamui closes every list of a frame in order
+ * (opaque, opaque modifier, translucent, translucent modifier, punch-through),
+ * sending a bare End Of List for the empty ones. A bare EOL therefore closes
+ * the next list in that order, not the last one that had polygons: Border Down
+ * draws only a translucent loading bar, and Kamui's DMA queue waited for the
+ * opaque list's interrupt (bit 7) that it never got. */
+static int list_has_polys = 0;
+static unsigned lists_closed = 0;
 
 static void ta_process_packet(const uint32_t *data) {
     int para_type = (data[0] >> 29) & 7;
@@ -364,7 +410,17 @@ static void ta_process_packet(const uint32_t *data) {
          * translucent and translucent modifier are consecutive; punch-through
          * sits on its own bit. */
         static const int eol_bit[8] = { 7, 8, 9, 10, 21, 21, 21, 21 };
-        dc_hw_raise_istnrm(eol_bit[open_list & 7]);
+        { int lt = open_list & 7;
+          if (!list_has_polys) {
+              static const int order[5] = { 0, 1, 2, 3, 4 };
+              for (int i = 0; i < 5; i++)
+                  if (!(lists_closed & (1u << order[i]))) { lt = order[i]; break; }
+          }
+          lists_closed |= 1u << lt;
+          list_has_polys = 0;
+          static int n = 0; int bit = eol_bit[lt];
+          if (n++ < 20) printf("[TA] end of list %d -> ISTNRM bit %d\n", lt, bit);
+          dc_hw_raise_istnrm(bit); }
         g_ta.strip_count = 0;
         break;
     }
@@ -377,6 +433,7 @@ static void ta_process_packet(const uint32_t *data) {
     case TA_PARAM_SPRITE: {
         int lt = (data[0] >> 24) & 7;
         open_list = lt;
+        list_has_polys = 1;
         list_type_hist[lt]++;
         int poly_size = ta_poly_size(data[0]);
         if (poly_size == 64) {
@@ -414,6 +471,8 @@ void pvr2_ta_init(void) {
         g_ta.lists[i].vertices = (PVR2RenderVertex *)calloc(
             PVR2_MAX_VERTICES, sizeof(PVR2RenderVertex));
         g_ta.lists[i].count = 0;
+        g_ta.batches[i] = (PVR2Batch *)calloc(PVR2_MAX_BATCHES, sizeof(PVR2Batch));
+        g_ta.nbatches[i] = 0;
     }
 
     g_ta.current_list = -1;
@@ -462,6 +521,8 @@ static int g_ta_has_drawn = 0;
 int pvr2_ta_has_drawn(void) { return g_ta_has_drawn; }
 
 void pvr2_ta_reset(void) {
+    lists_closed = 0;
+    list_has_polys = 0;
     if (g_ta.total_vertices > 0) g_ta_has_drawn = 1;
     /* Report the first frame that actually carries geometry: the interesting
      * moment is when a game stops submitting empty lists. */
@@ -496,6 +557,7 @@ void pvr2_ta_reset(void) {
 
     for (int i = 0; i < PVR2_NUM_LISTS; i++) {
         g_ta.lists[i].count = 0;
+        g_ta.nbatches[i] = 0;
     }
     g_ta.strip_count = 0;
     g_ta.awaiting_second = 0;
@@ -515,4 +577,10 @@ void pvr2_ta_get_stats(int *packets, int *vertices, int *polygons) {
     if (packets)  *packets  = g_ta.packets_received;
     if (vertices) *vertices = g_ta.total_vertices;
     if (polygons) *polygons = g_ta.total_polygons;
+}
+
+const PVR2Batch *pvr2_ta_get_batches(int list_type, int *count) {
+    if (list_type < 0 || list_type >= PVR2_NUM_LISTS) { *count = 0; return NULL; }
+    *count = g_ta.nbatches[list_type];
+    return g_ta.batches[list_type];
 }

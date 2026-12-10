@@ -102,7 +102,11 @@ void sh4_dump_native_stack(const char *tag) {
     printf("\n");
 }
 #else
-void sh4_dump_native_stack(const char *tag) { (void)tag; }
+/* No dbghelp off Windows: a game can supply its own stack dump (e.g. a shadow
+ * stack built with -finstrument-functions) by defining this hook. */
+__attribute__((weak)) void sh4_native_stack_hook(const char *tag);
+void sh4_dump_native_stack(const char *tag) { if (sh4_native_stack_hook) sh4_native_stack_hook(tag); }
+void sh4_install_crash_handler(void) {}
 #endif
 
 /* Write watchpoint. Set DCRECOMP_WATCH to an address (hex, 0x-prefixed) and
@@ -118,12 +122,37 @@ static uint32_t g_watch_addr2 = 0;
 static int g_watch_init = 0;
 
 static void watch_check(uint32_t addr, uint32_t val) {
-    { static int rl = -2; static uint32_t lo, hi;
+    /* DCRECOMP_LITWATCH=<file>: sorted list of literal-pool addresses (one per
+     * line). Reports the first write to each: the recompiler baked those
+     * literals into constants, so a game that rewrites its own literal pool
+     * runs with stale values. Feed what this finds to --volatile-literals. */
+    { static int st = -1; static uint32_t *lits; static int nl; static uint32_t lo, hi;
+      static uint8_t *seen;
+      if (st < 0) { st = 0; const char *fn = getenv("DCRECOMP_LITWATCH");
+          FILE *lf = fn ? fopen(fn, "r") : NULL;
+          if (lf) { char ln[64]; int cap = 1 << 16; lits = malloc(cap * 4);
+              while (fgets(ln, sizeof ln, lf)) { if (nl == cap) { cap *= 2; lits = realloc(lits, cap * 4); }
+                  lits[nl++] = (uint32_t)strtoul(ln, NULL, 0) & 0x1FFFFFFF; }
+              fclose(lf); seen = calloc(nl, 1);
+              if (nl) { lo = lits[0]; hi = lits[nl - 1]; st = 1; } } }
+      if (st == 1) { uint32_t a = addr & 0x1FFFFFFC;
+          if (a >= lo && a <= hi) { int l = 0, h = nl - 1;
+              while (l <= h) { int m = (l + h) / 2;
+                  if (lits[m] == a) { if (!seen[m]) { seen[m] = 1;
+                          printf("[LITWRITE] 0x%08X = 0x%08X\n", a | 0x80000000u, val); } break; }
+                  if (lits[m] < a) l = m + 1; else h = m - 1; } } } }
+
+    /* DCRECOMP_WATCHRANGE=addr[:len[:value]] - non-zero writes in the range,
+     * or only writes of `value` when one is given. */
+    { static int rl = -2; static uint32_t lo, hi, want; static int has_want;
       if (rl == -2) { const char *e = getenv("DCRECOMP_WATCHRANGE");
-          if (e) { lo = (uint32_t)strtoul(e, NULL, 0); hi = lo + 0x20; rl = 1; }
+          if (e) { char *q; lo = (uint32_t)strtoul(e, &q, 0); hi = lo + 0x20;
+                   if (*q == ':') { hi = lo + (uint32_t)strtoul(q + 1, &q, 0);
+                       if (*q == ':') { want = (uint32_t)strtoul(q + 1, NULL, 0); has_want = 1; } }
+                   rl = 1; }
           else rl = 0; }
       if (rl == 1) { uint32_t a = addr & 0x1FFFFFFF;
-          if (val && a >= (lo & 0x1FFFFFFF) && a < (hi & 0x1FFFFFFF)) {
+          if (val && (!has_want || val == want) && a >= (lo & 0x1FFFFFFF) && a < (hi & 0x1FFFFFFF)) {
               static int n = 0;
               if (++n < 24) {
                   printf("[RANGE] 0x%08X = 0x%08X\n", addr, val);
@@ -253,6 +282,18 @@ void sh4_credit_elapsed_ms(uint32_t ms) {
 }
 
 uint64_t dc_aica_arm_instructions(void);   /* hal/dc_hardware.c */
+
+/* A guest longjmp unwound by a native longjmp (see the game's main.c) can leave
+ * an interrupt handler without returning through sh4_poll_irq, so the
+ * "inside a handler" flag would stay set and block every later interrupt. */
+void sh4_irq_reset_nesting(void) { g_in_irq = false; }
+
+/* Runs after an interrupt handler returns and the interrupted state has been
+ * restored - the point where hardware would execute the handler's rte. A game
+ * that patches the exception return address to preempt (switch threads on
+ * return from interrupt) needs to act exactly there. */
+static void (*g_post_irq_hook)(SH4CPU *cpu) = NULL;
+void sh4_set_post_irq_hook(void (*hook)(SH4CPU *cpu)) { g_post_irq_hook = hook; }
 
 void sh4_poll_irq(SH4CPU *cpu) {
     if (!g_hardware) return;
@@ -398,10 +439,17 @@ void sh4_poll_irq(SH4CPU *cpu) {
                        every = e ? atoi(e) : 0; }
       if (every > 0 && (++n % every) == 0) sh4_dump_native_stack("irq"); }
 
+    /* pc too: a poll can land in a jsr's delay slot (the slot is often a
+     * load), after pc already holds the call target. The handler's own calls
+     * leave pc pointing at whatever they called last - Border Down's timer
+     * handler leaves the TMU register address 0xFFD8000C there, and the
+     * interrupted jsr then calls it. */
+    uint32_t saved_pc = cpu->pc;
     g_in_irq = true;
     g_irq_delivered++;
     g_irq_handler(cpu);
     g_in_irq = false;
+    cpu->pc = saved_pc;
 
     memcpy(cpu->r, f.r, sizeof f.r);
     cpu->pr = f.pr; cpu->sr = f.sr; cpu->gbr = f.gbr;
@@ -409,6 +457,10 @@ void sh4_poll_irq(SH4CPU *cpu) {
     cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
     memcpy(cpu->fr, f.fr, sizeof f.fr);
     memcpy(cpu->xf, f.xf, sizeof f.xf);
+    /* The hook can switch threads (an RTOS preempting from the interrupt);
+     * by the time it returns here, this thread has been resumed and whatever
+     * ran meanwhile has left its own pc behind. */
+    if (g_post_irq_hook) { g_post_irq_hook(cpu); cpu->pc = saved_pc; }
 }
 
 DCHardware *sh4_get_hardware(void) {
@@ -425,6 +477,34 @@ void sh4_set_cpu_ref(SH4CPU *cpu) {
 
 uint8_t *sh4_get_ram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->ram : NULL;
+}
+
+void dcrecomp_dump_calltrace(int count);
+uint32_t g_vram_page_gen[0x800000u >> SH4_VRAM_PAGE_SHIFT];
+uint32_t g_vram_gen;
+
+
+/* DCRECOMP_AICAMEM=1: log SH-4 accesses to sound RAM (writes below 0x10000, the driver upload, skipped). */
+static int sh4_aica_trace_all = 0;
+static void aica_mem_trace(const char *kind, uint32_t off, uint32_t val, SH4CPU *cpu) {
+    static int on = -1, n = 0;
+    if (on < 0) on = getenv("DCRECOMP_AICAMEM") ? 1 : 0;
+    if (!on || n >= 3000 || (kind[0] == 'W' && (val == 0x44504D44u || (off < 0x10000 && !sh4_aica_trace_all)))) return;
+    n++;
+    printf("[AICAMEM] %s %06X = %08X (pr=%08X)\n", kind, off, val, cpu->pr);
+}
+
+/* DCRECOMP_AUDIOTAP: SH-4 writes into the top of sound RAM (where the music
+ * stream ring lives), coalesced into runs, with the mixer's sample clock. */
+static void tap_write(uint32_t off, int len) {
+    static int on = -1; static uint32_t run_start, run_end; static int nlog;
+    extern uint64_t g_aica_sample_clock;
+    if (on < 0) on = getenv("DCRECOMP_AUDIOTAP") ? 1 : 0;
+    if (!on || off < 0x1F0000) return;
+    if (off == run_end) { run_end = off + len; return; }
+    if (run_end > run_start && nlog < 2000) { nlog++;
+        printf("[TAPW] t=%llu %06X-%06X\n", (unsigned long long)g_aica_sample_clock, run_start, run_end); }
+    run_start = off; run_end = off + len;
 }
 
 uint8_t *sh4_get_vram_ptr(void) {
@@ -590,6 +670,11 @@ uint32_t sh4_get_ram_mask(void) {
 uint32_t sh4_get_dmac_reg(int idx) {
     if (!g_cpu_ref || idx < 0 || idx >= 17) return 0;
     return g_cpu_ref->dmac_regs[idx];
+}
+
+void sh4_set_dmac_reg(int idx, uint32_t val) {
+    if (!g_cpu_ref || idx < 0 || idx >= 17) return;
+    g_cpu_ref->dmac_regs[idx] = val;
 }
 
 void sh4_init_ex(SH4CPU *cpu, uint32_t ram_size) {
@@ -763,7 +848,7 @@ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
         return cpu->vram[phys - 0x05000000];
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        return cpu->aica_ram[phys - DC_AICA_BASE];
+        { uint8_t v8 = cpu->aica_ram[phys - DC_AICA_BASE]; aica_mem_trace("R8 ", phys - DC_AICA_BASE, v8, cpu); return v8; }
     }
     if (is_hw_register(phys) && g_hardware) {
         uint32_t aligned = phys & ~3;
@@ -788,7 +873,7 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
         return *(uint16_t *)(cpu->vram + (phys - 0x05000000));
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        return *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE));
+        { uint16_t v16 = *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)); aica_mem_trace("R16", phys - DC_AICA_BASE, v16, cpu); return v16; }
     }
     if (is_hw_register(phys) && g_hardware) {
         uint32_t aligned = phys & ~3;
@@ -879,6 +964,25 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
      * sound init, and it is the same starvation Crazy Taxi's init sits in. */
     if ((g_read_seq & 0xFF) == 0) sh4_poll_irq(cpu);
     if ((g_read_seq & 0x3FFFFF) == 0) {
+        /* Stall watchdog: no frame for 3 s means the game is stuck in a loop;
+         * say where, once per stall. */
+        { static int last_fc = -1, dumped = 0; static uint64_t since = 0;
+          uint64_t now = platform_get_ticks_ms();
+          int fc = dc_hw_frame_count();
+          if (fc != last_fc) { last_fc = fc; since = now; dumped = 0; }
+          else if (fc > 0 && !dumped && now - since > 3000) {
+              dumped = 1;
+              printf("[WATCHDOG] no frame for %llu ms (frame %d, pc=0x%08X pr=0x%08X sr=0x%08X)\n",
+                     (unsigned long long)(now - since), fc, cpu->pc, cpu->pr, cpu->sr);
+              dcrecomp_dump_calltrace(160);
+              { const char *ad = getenv("DCRECOMP_AICADUMP");
+                if (ad && cpu->aica_ram) { FILE *f = fopen(ad, "wb");
+                    if (f) { fwrite(cpu->aica_ram, 1, 2 * 1024 * 1024, f); fclose(f);
+                             printf("[WATCHDOG] sound RAM written to %s\n", ad); } } }
+              { const char *rd = getenv("DCRECOMP_RAMDUMP");
+                if (rd && cpu->ram) { FILE *f = fopen(rd, "wb");
+                    if (f) { fwrite(cpu->ram, 1, 16 * 1024 * 1024, f); fclose(f); } } }
+          } }
         printf("[HEARTBEAT] t=%llums arm7=%lluk read32 #%uM addr=0x%08X pc=0x%08X pr=0x%08X sr=0x%08X irq=%llu reent=%llu masked=%llu\n",
                (unsigned long long)platform_get_ticks_ms(),
                (unsigned long long)(dc_aica_arm_instructions() / 1000),
@@ -905,7 +1009,7 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
         uint32_t off = phys - DC_AICA_BASE;
-        uint32_t v = *(uint32_t *)(cpu->aica_ram + off);
+        uint32_t v = *(uint32_t *)(cpu->aica_ram + off); aica_mem_trace("R32", off, v, cpu);
         /* Only answer while nothing has written the word - if the game puts
          * its own value there, that is the real state and it wins - and only
          * once the driver would have been up to write it. */
@@ -974,15 +1078,15 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        cpu->vram[phys - DC_VRAM_BASE] = val;
+        cpu->vram[phys - DC_VRAM_BASE] = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 1);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        cpu->vram[phys - 0x05000000] = val;
+        cpu->vram[phys - 0x05000000] = val; sh4_vram_dirty(phys - 0x05000000, 1);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        cpu->aica_ram[phys - DC_AICA_BASE] = val;
+        cpu->aica_ram[phys - DC_AICA_BASE] = val; aica_mem_trace("W8 ", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 1);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1004,15 +1108,15 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        *(uint16_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val;
+        *(uint16_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 2);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        *(uint16_t *)(cpu->vram + (phys - 0x05000000)) = val;
+        *(uint16_t *)(cpu->vram + (phys - 0x05000000)) = val; sh4_vram_dirty(phys - 0x05000000, 2);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val;
+        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W16", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 2);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1138,15 +1242,15 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
         return;
     }
     if (phys >= DC_VRAM_BASE && phys < DC_VRAM_BASE + DC_VRAM_SIZE) {
-        *(uint32_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val;
+        *(uint32_t *)(cpu->vram + (phys - DC_VRAM_BASE)) = val; sh4_vram_dirty(phys - DC_VRAM_BASE, 4);
         return;
     }
     if (phys >= 0x05000000 && phys < 0x05800000) {
-        *(uint32_t *)(cpu->vram + (phys - 0x05000000)) = val;
+        *(uint32_t *)(cpu->vram + (phys - 0x05000000)) = val; sh4_vram_dirty(phys - 0x05000000, 4);
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val;
+        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W32", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 4);
         return;
     }
     if (phys >= 0x00700000 && phys < 0x00710000) {
@@ -1210,12 +1314,32 @@ void sh4_sq_prefetch(SH4CPU *cpu, uint32_t addr) {
     uint32_t qacr = cpu->qacr[sq_idx];
     uint32_t dest = (((qacr >> 2) & 7) << 26) | (addr & 0x03FFFFE0);
 
+    /* With the MMU on (MMUCR.AT), QACR is not used: the store queue address is
+     * translated through the UTLB like any other. Games map the SQ area onto
+     * RAM to use it as a fast copy engine and onto the TA FIFO for geometry
+     * (Border Down: 0xE0000000 -> RAM, 0xE1000000 -> TA, 1 MB pages). Using
+     * QACR there sent RAM copies to the TA and vice versa. */
+    if (cpu->mmucr & 1) {
+        for (int i = 0; i < 64; i++) {
+            uint32_t ea = cpu->utlb_addr[i];
+            if (!(ea & 0x100)) continue;
+            uint32_t ed = cpu->utlb_data1[i];
+            int sz = ((ed >> 6) & 2) | ((ed >> 4) & 1);
+            uint32_t mask = sz == 0 ? 0xFFFFFC00 : sz == 1 ? 0xFFFFF000 :
+                            sz == 2 ? 0xFFFF0000 : 0xFFF00000;
+            if ((addr & mask) == (ea & mask)) {
+                dest = ((ed & 0x1FFFFC00) | (addr & ~mask)) & ~31u;
+                break;
+            }
+        }
+    }
+
     if (dest >= 0x10000000 && dest < 0x10800000) {
         pvr2_ta_write(cpu->sq[sq_idx]);
     } else if (dest >= DC_VRAM_BASE && dest < DC_VRAM_BASE + DC_VRAM_SIZE) {
         uint32_t offset = dest - DC_VRAM_BASE;
         if (offset + 32 <= DC_VRAM_SIZE) {
-            memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32);
+            memcpy(cpu->vram + offset, cpu->sq[sq_idx], 32); sh4_vram_dirty(offset, 32);
         }
     } else {
         for (int i = 0; i < 8; i++) {

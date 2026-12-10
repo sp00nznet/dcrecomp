@@ -56,6 +56,8 @@ add_library(dcrecomp_core STATIC
     src/hal/arm7.c
     src/hal/pvr2_ta.c
     src/hal/pvr2_render.c
+    src/hal/pvr2_tex.c
+    src/hal/aica_mix.c
     src/platform/platform_sdl2.c
 )
 
@@ -66,6 +68,8 @@ if(MSVC)
     # dbghelp resolves frame addresses to recompiled function names
     target_link_libraries(dcrecomp_core PUBLIC dbghelp)
     target_link_options(dcrecomp_core PUBLIC /DEBUG)
+elseif(WIN32)
+    target_link_libraries(dcrecomp_core PUBLIC dbghelp)
 endif()
 
 # Link SDL2/OpenGL

@@ -55,3 +55,25 @@ The log stops after 100 lines, so a long list takes more than one run.
 
 The last row is byte-identical to the output from before the list moved out of
 the toolkit.
+
+## `--mid-entries`: enterable without splitting functions
+
+`--entries` makes each address a function boundary. That is right for a real
+function start found only at runtime, but wrong for an address in the middle
+of a function: a loop spanning the split stops being a local `goto`.
+
+`--mid-entries FILE` (same format) adds addresses as mid-function entries
+instead: the containing function gets a `case` in its entry switch and a
+wrapper the dispatcher can call. Use it for addresses the game reaches by a
+computed jump into the middle of code - for example every call return point,
+when a game resumes setjmp/longjmp coroutines by walking return addresses.
+
+## `--volatile-literals`: literal pools the game rewrites
+
+The recompiler bakes `mov.l @(disp,PC)` literals into constants. A few games
+write into their own literal pool at run time (a "current task" pointer, an
+SPC to resume at). Run with `DCRECOMP_LITWATCH=<file>`, where the file lists
+every literal address (one per line, sorted; the `/* @0x... */` comments in
+the generated code are a ready source), collect the `[LITWRITE]` addresses,
+and pass them back with `--volatile-literals FILE`: those loads then read
+memory.

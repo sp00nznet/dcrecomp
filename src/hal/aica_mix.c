@@ -40,7 +40,8 @@ typedef struct {
 } Chan;
 
 static Chan g_ch[NCH];
-unsigned g_clipped;   /* samples clamped to 16 bits, for the audio log */
+unsigned g_clipped;
+uint64_t g_aica_sample_clock;   /* samples mixed since start */   /* samples clamped to 16 bits, for the audio log */
 static const uint32_t *g_regs;   /* AICA register file, 32-bit words */
 
 static inline uint32_t R(int ch, int off) { return g_regs[(ch * 0x80 + off) / 4] & 0xFFFF; }
@@ -242,6 +243,14 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
             for (int i = 0; i < n && c->playing; i++) {
                 if ((i & 31) == 0) chan_gains(ch, c, &gl, &gr);
                 int16_t s = fetch(c, ch, ram);
+                { static int tap = -1; if (tap < 0) tap = getenv("DCRECOMP_AUDIOTAP") ? 1 : 0;
+                  if (tap && fmt == 0 && loop) {
+                      static int16_t prev[64]; static int nlog;
+                      int d = s - prev[ch]; if (d < 0) d = -d;
+                      if (d > 6000 && nlog < 400) { nlog++;
+                          printf("[TAP] t=%llu ch%02d pos=%04X s=%d prev=%d\n",
+                                 (unsigned long long)(g_aica_sample_clock + i), ch, c->pos, s, prev[ch]); }
+                      prev[ch] = s; } }
                 if (fmt < 2 && c->frac) {               /* linear interpolation */
                     uint32_t save = c->pos; c->pos = save + 1 >= lea && lea ? (loop ? lsa : save) : save + 1;
                     int16_t s2 = fetch(c, ch, ram); c->pos = save;
@@ -286,6 +295,7 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
             buf[i] = (int16_t)v;
         }
         platform_audio_push(buf, n);
+        g_aica_sample_clock += (uint64_t)n;
         frames -= n;
     }
 }

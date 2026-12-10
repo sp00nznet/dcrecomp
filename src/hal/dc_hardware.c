@@ -499,6 +499,14 @@ void dc_hw_write32(DCHardware *hw, uint32_t addr, uint32_t val) {
         /* Poll input events to keep window responsive */
         platform_poll_events(hw);
         apply_input_script(hw);
+        /* DCRECOMP_AICADUMP_FRAME=N[:path]: write sound RAM at frame N. */
+        { static int want = -2; static const char *path;
+          if (want == -2) { const char *e = getenv("DCRECOMP_AICADUMP_FRAME"); want = e ? atoi(e) : -1;
+                            path = e && strchr(e, ':') ? strchr(e, ':') + 1 : "aica_dump.bin"; }
+          if (want > 0 && hw->frame_count == want) {
+              FILE *f = fopen(path, "wb");
+              if (f) { fwrite(sh4_get_aica_ram_ptr(), 1, 2 * 1024 * 1024, f); fclose(f);
+                       printf("[AICA] sound RAM written to %s at frame %d\n", path, want); } } }
         /* Signal render complete via interrupt */
         { static unsigned frames = 0; static uint64_t t0 = 0;
           uint64_t now = platform_get_ticks_ms();
@@ -816,6 +824,8 @@ static uint32_t *aica_reg(uint32_t off) {
  * A period can be as short as 44 samples, so catching up across a long gap
  * means several overflows; the driver only sees one interrupt for them, which
  * is what the hardware would do too - SCIPD is a bit, not a count. */
+uint64_t g_mix_max_gap_us;   /* longest gap between mixer updates, for the audio log */
+
 static void aica_advance_timer_a(void) {
     static uint64_t last_us;
     static uint64_t acc;      /* microseconds x 441, not yet turned into samples */
@@ -828,6 +838,7 @@ static void aica_advance_timer_a(void) {
      * on every call; called every few microseconds, the clock ran ~3% fast and
      * the audio ring had to throw the surplus away - an audible click each
      * time. */
+    { uint64_t gap = now_us - last_us; if (gap > g_mix_max_gap_us) g_mix_max_gap_us = gap; }
     acc += (now_us - last_us) * 441;
     last_us = now_us;
     uint32_t samples = (uint32_t)(acc / 10000);

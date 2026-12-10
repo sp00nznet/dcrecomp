@@ -402,7 +402,7 @@ void platform_audio_push(const int16_t *lr, int frames) {
       if (!t0) t0 = now;
       if (getenv("DCRECOMP_AUDIOLOG") && now - t0 > 2000) {
           t0 = now;
-          { extern unsigned g_clipped; printf("[AUDIO] fill %d frames, underruns %u, dropped %u, pushed %u, consumed %u, clipped %u\n", wr + frames - SDL_AtomicGet(&g_rd), g_underruns, g_dropped, g_pushed, g_consumed, g_clipped); }
+          { extern unsigned g_clipped; extern uint64_t g_mix_max_gap_us; printf("[AUDIO] fill %d frames, underruns %u, dropped %u, pushed %u, consumed %u, clipped %u, max gap %llu ms\n", wr + frames - SDL_AtomicGet(&g_rd), g_underruns, g_dropped, g_pushed, g_consumed, g_clipped, (unsigned long long)(g_mix_max_gap_us / 1000)); g_mix_max_gap_us = 0; }
       } }
 }
 

@@ -1041,8 +1041,7 @@ class SH4Recompiler:
             return (f"{{ int64_t mac = ((int64_t)cpu->mach << 32) | cpu->macl;\n"
                     f"    int32_t a = (int32_t)sh4_read32(cpu, cpu->r[{n}]);\n"
                     f"    int32_t b = (int32_t)sh4_read32(cpu, cpu->r[{m}]);\n"
-                    f"    mac += (int64_t)a * (int64_t)b;\n"
-                    f"    cpu->mach = (uint32_t)(mac >> 32); cpu->macl = (uint32_t)mac;\n"
+                    f"    sh4_mac_l(cpu, a, b); (void)mac;\n"
                     f"    cpu->r[{n}] += 4; cpu->r[{m}] += 4; }}"), False, None, False
 
         # ---- TRAPA ----
@@ -1080,8 +1079,7 @@ class SH4Recompiler:
             return (f"{{ int32_t a = (int32_t)(int16_t)sh4_read16(cpu, cpu->r[{n}]);\n"
                     f"    int32_t b = (int32_t)(int16_t)sh4_read16(cpu, cpu->r[{m}]);\n"
                     f"    int64_t mac = ((int64_t)cpu->mach << 32) | cpu->macl;\n"
-                    f"    mac += (int64_t)a * (int64_t)b;\n"
-                    f"    cpu->mach = (uint32_t)(mac >> 32); cpu->macl = (uint32_t)mac;\n"
+                    f"    sh4_mac_w(cpu, a, b); (void)mac;\n"
                     f"    cpu->r[{n}] += 2; cpu->r[{m}] += 2; }}"), False, None, False
 
         # ---- XOR #imm, R0 ----

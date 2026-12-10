@@ -494,6 +494,19 @@ static void aica_mem_trace(const char *kind, uint32_t off, uint32_t val, SH4CPU 
     printf("[AICAMEM] %s %06X = %08X (pr=%08X)\n", kind, off, val, cpu->pr);
 }
 
+/* DCRECOMP_AUDIOTAP: SH-4 writes into the top of sound RAM (where the music
+ * stream ring lives), coalesced into runs, with the mixer's sample clock. */
+static void tap_write(uint32_t off, int len) {
+    static int on = -1; static uint32_t run_start, run_end; static int nlog;
+    extern uint64_t g_aica_sample_clock;
+    if (on < 0) on = getenv("DCRECOMP_AUDIOTAP") ? 1 : 0;
+    if (!on || off < 0x1F0000) return;
+    if (off == run_end) { run_end = off + len; return; }
+    if (run_end > run_start && nlog < 2000) { nlog++;
+        printf("[TAPW] t=%llu %06X-%06X\n", (unsigned long long)g_aica_sample_clock, run_start, run_end); }
+    run_start = off; run_end = off + len;
+}
+
 uint8_t *sh4_get_vram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->vram : NULL;
 }
@@ -1073,7 +1086,7 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        cpu->aica_ram[phys - DC_AICA_BASE] = val; aica_mem_trace("W8 ", phys - DC_AICA_BASE, val, cpu);
+        cpu->aica_ram[phys - DC_AICA_BASE] = val; aica_mem_trace("W8 ", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 1);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1103,7 +1116,7 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W16", phys - DC_AICA_BASE, val, cpu);
+        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W16", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 2);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1237,7 +1250,7 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W32", phys - DC_AICA_BASE, val, cpu);
+        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W32", phys - DC_AICA_BASE, val, cpu); tap_write(phys - DC_AICA_BASE, 4);
         return;
     }
     if (phys >= 0x00700000 && phys < 0x00710000) {

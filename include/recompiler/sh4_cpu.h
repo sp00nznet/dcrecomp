@@ -154,6 +154,35 @@ void sh4_set_cpu_ref(SH4CPU *cpu);
 uint8_t *sh4_get_ram_ptr(void);
 uint8_t *sh4_get_vram_ptr(void);
 
+/* MAC.W / MAC.L accumulate. With SR.S clear they add into the 64-bit MACH:MACL.
+ * With SR.S set they saturate - MAC.W at 32 bits (MACL; MACH bit 0 flags the
+ * overflow), MAC.L at 48 bits - which is how fixed-point audio code clamps. */
+static inline void sh4_mac_w(SH4CPU *cpu, int32_t a, int32_t b) {
+    if (cpu->sr & SR_S) {
+        int64_t t = (int64_t)(int32_t)cpu->macl + (int64_t)a * (int64_t)b;
+        if (t > 0x7FFFFFFFLL)       { cpu->macl = 0x7FFFFFFFu; cpu->mach |= 1; }
+        else if (t < -0x80000000LL) { cpu->macl = 0x80000000u; cpu->mach |= 1; }
+        else cpu->macl = (uint32_t)t;
+    } else {
+        int64_t mac = (int64_t)(((uint64_t)cpu->mach << 32) | cpu->macl);
+        mac += (int64_t)a * (int64_t)b;
+        cpu->mach = (uint32_t)((uint64_t)mac >> 32); cpu->macl = (uint32_t)mac;
+    }
+}
+static inline void sh4_mac_l(SH4CPU *cpu, int32_t a, int32_t b) {
+    int64_t mac = (int64_t)(((uint64_t)cpu->mach << 32) | cpu->macl);
+    if (cpu->sr & SR_S) {
+        mac = (mac << 16) >> 16;                    /* 48-bit accumulator */
+        mac += (int64_t)a * (int64_t)b;
+        const int64_t hi = 0x00007FFFFFFFFFFFLL, lo = -0x0000800000000000LL;
+        if (mac > hi) mac = hi; else if (mac < lo) mac = lo;
+    } else {
+        mac += (int64_t)a * (int64_t)b;
+    }
+    cpu->mach = (uint32_t)((uint64_t)mac >> 32); cpu->macl = (uint32_t)mac;
+}
+
+
 /* VRAM write tracking, by 4 KB page. Every write stamps its page with a
  * counter that only grows, so a cached decode of VRAM (a texture) is still
  * good while none of its pages carries a stamp newer than the decode. */

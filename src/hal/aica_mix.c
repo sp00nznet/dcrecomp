@@ -35,6 +35,7 @@ typedef struct {
     int adpcm_prev, adpcm_step;
     int adpcm_loop_prev, adpcm_loop_step, adpcm_loop_saved;
     int16_t cur;            /* current decoded sample */
+    int16_t adpcm_prev_out; /* the one before it, for interpolation */
     uint32_t cur_pos;       /* position cur belongs to */
 } Chan;
 
@@ -47,45 +48,69 @@ static inline uint32_t R(int ch, int off) { return g_regs[(ch * 0x80 + off) / 4]
 /* ---- envelope -----------------------------------------------------------
  * Effective rate = 2*R (+ key scaling, ignored), 0..63. The time to cross
  * the whole 96 dB range halves every 4 rate steps; rate 0 never moves. */
-static int g_eg_step_q16[64];   /* attenuation units per sample, 16.16 */
+/* Time, in ms, for the envelope to cross its whole range at each effective
+ * rate (0-63): the attack and decay/release tables of the AICA's SCSP-family
+ * envelope generator. Rates 0 and 1 never move. */
+static const double AR_MS[64] = {
+    0, 0, 8100.0, 6900.0, 6000.0, 4800.0, 4000.0, 3400.0, 3000.0, 2400.0, 2000.0, 1700.0, 1500.0,
+    1200.0, 1000.0, 860.0, 760.0, 600.0, 500.0, 430.0, 380.0, 300.0, 250.0, 220.0, 190.0, 150.0,
+    130.0, 110.0, 95.0, 76.0, 63.0, 55.0, 47.0, 38.0, 31.0, 27.0, 24.0, 19.0, 15.0, 13.0, 12.0,
+    9.4, 7.9, 6.8, 6.0, 4.7, 3.8, 3.4, 3.0, 2.4, 2.0, 1.8, 1.6, 1.3, 1.1, 0.93, 0.85, 0.65, 0.53,
+    0.44, 0.40, 0.35, 0.0, 0.0 };
+static const double DR_MS[64] = {
+    0, 0, 118200.0, 101300.0, 84400.0, 67500.0, 59100.0, 50600.0, 42200.0, 33800.0, 29600.0,
+    25300.0, 21100.0, 16900.0, 14800.0, 12700.0, 10500.0, 8400.0, 7400.0, 6300.0, 5200.0, 4200.0,
+    3700.0, 3200.0, 2600.0, 2100.0, 1800.0, 1600.0, 1300.0, 1050.0, 900.0, 800.0, 650.0, 530.0,
+    460.0, 400.0, 330.0, 260.0, 230.0, 200.0, 160.0, 130.0, 115.0, 100.0, 80.0, 65.0, 57.0, 50.0,
+    40.0, 33.0, 29.0, 25.0, 20.0, 16.0, 14.0, 12.0, 10.0, 8.2, 7.2, 6.1, 5.1, 4.1, 3.6, 3.1 };
+static int g_ar_q16[64], g_dr_q16[64];   /* attenuation units per sample, 16.16 */
 static void eg_init(void) {
     for (int r = 0; r < 64; r++) {
-        if (r < 2) { g_eg_step_q16[r] = 0; continue; }
-        double ms = 118200.0 * pow(2.0, -r / 4.0);          /* ~0 dB -> -96 dB */
-        double samples = ms * 44.1;
-        double per = 1024.0 / (samples < 1 ? 1 : samples);
-        g_eg_step_q16[r] = (int)(per * 65536.0);
-        if (g_eg_step_q16[r] < 1) g_eg_step_q16[r] = 1;
+        g_ar_q16[r] = AR_MS[r] > 0 ? (int)(1024.0 / (AR_MS[r] * 44.1) * 65536.0) : (r < 2 ? 0 : 1024 << 16);
+        g_dr_q16[r] = DR_MS[r] > 0 ? (int)(1024.0 / (DR_MS[r] * 44.1) * 65536.0) : (r < 2 ? 0 : 1024 << 16);
+        if (r >= 2 && g_ar_q16[r] < 1) g_ar_q16[r] = 1;
+        if (r >= 2 && g_dr_q16[r] < 1) g_dr_q16[r] = 1;
     }
+}
+
+/* Effective rate: 2*R, plus key-rate scaling from the octave when KRS != 15. */
+static int eff_rate(int ch, int r) {
+    if (!r) return 0;
+    int krs = (int)((R(ch, 0x14) >> 10) & 15);
+    int rate = 2 * r;
+    if (krs != 15) {
+        int oct = (int)((R(ch, 0x18) >> 11) & 15); if (oct & 8) oct -= 16;
+        rate += krs + oct * 2 + (int)((R(ch, 0x18) >> 9) & 1);
+    }
+    return rate < 0 ? 0 : rate > 63 ? 63 : rate;
 }
 
 static void eg_advance(Chan *c, int ch) {
     uint32_t r10 = R(ch, 0x10), r14 = R(ch, 0x14);
     int ar = r10 & 31, d1r = (r10 >> 6) & 31, d2r = (r10 >> 11) & 31;
     int dl = (r14 >> 5) & 31, rr = r14 & 31;
-    int rate;
     switch (c->eg_state) {
-    case EG_ATTACK:
-        if (ar >= 31) { c->att = 0; c->eg_state = EG_DECAY1; return; }
-        rate = ar * 2;
-        c->eg_acc += g_eg_step_q16[rate] * 4;   /* attack runs faster */
+    case EG_ATTACK: {
+        int rate = eff_rate(ch, ar);
+        if (rate >= 62) { c->att = 0; c->eg_state = EG_DECAY1; return; }
+        c->eg_acc += g_ar_q16[rate];
         c->att -= c->eg_acc >> 16; c->eg_acc &= 0xFFFF;
         if (c->att <= 0) { c->att = 0; c->eg_state = EG_DECAY1; }
         return;
+    }
     case EG_DECAY1:
-        rate = d1r * 2;
-        c->eg_acc += g_eg_step_q16[rate];
+        c->eg_acc += g_dr_q16[eff_rate(ch, d1r)];
         c->att += c->eg_acc >> 16; c->eg_acc &= 0xFFFF;
-        if (c->att >= dl << 5) { c->att = dl << 5; c->eg_state = EG_DECAY2; }
+        if ((c->att >> 5) >= dl) c->eg_state = EG_DECAY2;
+        if (c->att > 0x3FF) c->att = 0x3FF;
         return;
     case EG_DECAY2:
-        rate = d2r * 2;
+        c->eg_acc += g_dr_q16[eff_rate(ch, d2r)];
         break;
     default:
-        rate = rr * 2;
+        c->eg_acc += g_dr_q16[eff_rate(ch, rr)];
         break;
     }
-    c->eg_acc += g_eg_step_q16[rate];
     c->att += c->eg_acc >> 16; c->eg_acc &= 0xFFFF;
     if (c->att >= 0x3FF) {
         c->att = 0x3FF;
@@ -129,6 +154,7 @@ static int16_t fetch(Chan *c, int ch, const uint8_t *ram) {
                 c->adpcm_loop_step = c->adpcm_step;
                 c->adpcm_loop_saved = 1;
             }
+            c->adpcm_prev_out = c->cur;
             c->cur = adpcm_next(c, ram, c->cur_pos);
             c->cur_pos++;
             if (c->cur_pos > p + 1) break;
@@ -216,6 +242,13 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
             for (int i = 0; i < n && c->playing; i++) {
                 if ((i & 31) == 0) chan_gains(ch, c, &gl, &gr);
                 int16_t s = fetch(c, ch, ram);
+                if (fmt < 2 && c->frac) {               /* linear interpolation */
+                    uint32_t save = c->pos; c->pos = save + 1 >= lea && lea ? (loop ? lsa : save) : save + 1;
+                    int16_t s2 = fetch(c, ch, ram); c->pos = save;
+                    s = (int16_t)(s + (((int)s2 - s) * (int)c->frac >> 10));
+                } else if (fmt >= 2 && c->frac) {
+                    s = (int16_t)(c->adpcm_prev_out + (((int)s - c->adpcm_prev_out) * (int)c->frac >> 10));
+                }
                 acc[2 * i]     += (s * gl) >> 12;
                 acc[2 * i + 1] += (s * gr) >> 12;
                 eg_advance(c, ch);
@@ -242,7 +275,15 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
         for (int i = 0; i < 2 * n; i++) {
             int v = (acc[i] * mgi) >> 12;
             if (v > 32767 || v < -32768) g_clipped++;
-            buf[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            /* Soft knee above 75% of full scale: loud passages bend instead of
+             * being chopped flat, which is what made the music sound harsh. */
+            int a = v < 0 ? -v : v;
+            if (a > 24576) {
+                double x = (a - 24576) / 8192.0;
+                a = 24576 + (int)(8191.0 * tanh(x));
+                v = v < 0 ? -a : a;
+            }
+            buf[i] = (int16_t)v;
         }
         platform_audio_push(buf, n);
         frames -= n;
@@ -262,4 +303,30 @@ uint32_t aica_mix_monitor_read(const uint32_t *regs, uint32_t off) {
                  (uint32_t)(c->playing ? c->att : 0x3FF);
     c->loop_end_hit = 0;     /* LP clears when read */
     return v;
+}
+
+/* Channel state for the log (F12 in the SDL build): what is playing and how
+ * loud, to tell a quiet or distorted passage apart. */
+void aica_mix_dump(const uint32_t *regs) {
+    g_regs = regs;
+    printf("[AICA-DUMP] MVOL=%u  active channels:\n", g_regs[0x2800 / 4] & 15);
+    for (int ch = 0; ch < NCH; ch++) {
+        Chan *c = &g_ch[ch];
+        if (!c->playing) continue;
+        uint32_t r0 = R(ch, 0), r18 = R(ch, 0x18), r20 = R(ch, 0x20), r24 = R(ch, 0x24), r28 = R(ch, 0x28);
+        printf("  ch%02d fmt=%u loop=%u sa=%06X lsa=%04X lea=%04X pos=%05X oct=%d fns=%03X "
+               "eg=%d att=%03X AR=%u D1R=%u D2R=%u DL=%u RR=%u KRS=%u TL=%02X DISDL=%u DIPAN=%02X ISEL=%u IMXL=%u\n",
+               ch, (r0 >> 7) & 3, (r0 >> 9) & 1, c->base, R(ch, 8), R(ch, 0xC), c->pos,
+               (int)((r18 >> 11) & 15) - (((r18 >> 11) & 8) ? 16 : 0), r18 & 0x3FF,
+               c->eg_state, c->att, R(ch, 0x10) & 31, (R(ch, 0x10) >> 6) & 31, (R(ch, 0x10) >> 11) & 31,
+               (R(ch, 0x14) >> 5) & 31, R(ch, 0x14) & 31, (R(ch, 0x14) >> 10) & 15,
+               (r28 >> 8) & 0xFF, (r24 >> 8) & 15, r24 & 31, r20 & 15, (r20 >> 4) & 15);
+    }
+    printf("  DSP out sends (EFSDL/EFPAN):");
+    for (int i = 0; i < 18; i++) {
+        uint32_t v = g_regs[(0x2000 + i * 4) / 4] & 0xFFFF;
+        if (v) printf(" [%d]=%04X", i, v);
+    }
+    printf("\n");
+    fflush(stdout);
 }

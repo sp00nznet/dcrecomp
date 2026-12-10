@@ -180,6 +180,8 @@ void dc_hw_raise_istnrm(int bit);
 uint32_t dc_hw_peek_reg(uint32_t addr);
 /* STARTRENDERs so far. */
 int dc_hw_frame_count(void);
+/* Log the AICA channels that are playing (bound to F12). */
+void dc_aica_dump_channels(void);
 
 /* Pending SB_ISTNRM bits, without counting as a read of the register. */
 uint32_t dc_hw_get_istnrm(DCHardware *hw);

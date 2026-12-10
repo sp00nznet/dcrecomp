@@ -42,6 +42,9 @@ uint64_t platform_get_ticks_us(void);
 void platform_audio_push(const int16_t *lr, int frames);
 int  platform_audio_queued_frames(void);
 
+/* Close the window and audio, flush the log and exit the process. */
+void platform_quit(void);
+
 /* Sleep for specified milliseconds */
 void platform_sleep_ms(uint32_t ms);
 

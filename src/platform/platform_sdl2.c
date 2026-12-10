@@ -110,6 +110,7 @@ void platform_sleep_ms(uint32_t ms) {
 }
 
 void platform_audio_push(const int16_t *lr, int frames) { (void)lr; (void)frames; }
+void platform_quit(void) { fflush(stdout); exit(0); }
 int  platform_audio_queued_frames(void) { return 0; }
 
 #else /* HAS_SDL2 */
@@ -120,6 +121,7 @@ int  platform_audio_queued_frames(void) { return 0; }
 static SDL_Window *g_window = NULL;
 static SDL_GLContext g_gl_context = NULL;
 static bool g_running = true;
+static SDL_AudioDeviceID g_audio_dev;
 
 int platform_init(int width, int height, const char *title) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
@@ -166,12 +168,24 @@ void platform_shutdown(void) {
     printf("[PLATFORM] SDL2 shutdown\n");
 }
 
+/* Leave cleanly: stop the sound, close the window, flush the log. The game
+ * itself has nothing to save; nothing it runs needs unwinding. */
+void platform_quit(void) {
+    printf("[PLATFORM] quit requested\n");
+    fflush(stdout); fflush(stderr);
+    if (g_audio_dev) { SDL_PauseAudioDevice(g_audio_dev, 1); SDL_CloseAudioDevice(g_audio_dev); }
+    if (g_gl_context) SDL_GL_DeleteContext(g_gl_context);
+    if (g_window) SDL_DestroyWindow(g_window);
+    SDL_Quit();
+    exit(0);
+}
+
 bool platform_poll_events(DCHardware *hw) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
         case SDL_QUIT:
-            g_running = false;
+            platform_quit();
             break;
 
         case SDL_KEYDOWN:
@@ -180,6 +194,19 @@ bool platform_poll_events(DCHardware *hw) {
             if (!ctrl) break;
             bool pressed = (event.type == SDL_KEYDOWN);
             uint32_t bit = 0;
+
+            /* Emulator keys, on press only: Esc quits, F11 / Alt+Enter toggle
+             * fullscreen, F12 logs the sound channels. */
+            if (pressed && !event.key.repeat) {
+                SDL_Keycode k = event.key.keysym.sym;
+                if (k == SDLK_ESCAPE) platform_quit();
+                if (k == SDLK_F11 || (k == SDLK_RETURN && (event.key.keysym.mod & KMOD_ALT))) {
+                    Uint32 fs = SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+                    SDL_SetWindowFullscreen(g_window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    break;
+                }
+                if (k == SDLK_F12) { dc_aica_dump_channels(); break; }
+            }
 
             switch (event.key.keysym.sym) {
             case SDLK_UP:     bit = CONT_DPAD_UP; break;
@@ -250,7 +277,6 @@ static int AUD_CEIL   = 3072;            /* ~70 ms */
 static int16_t g_ring[AUD_RING * 2];
 static SDL_atomic_t g_wr, g_rd;          /* frame counters, wrap freely */
 static int16_t g_last[2];
-static SDL_AudioDeviceID g_audio_dev;
 static int g_audio_state;   /* 0 = not tried, 1 = open, -1 = unavailable */
 static unsigned g_underruns, g_dropped, g_pushed, g_consumed;
 

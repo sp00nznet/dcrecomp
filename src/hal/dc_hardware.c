@@ -980,6 +980,8 @@ void dc_aica_reg_write(uint32_t off, uint32_t val) {
     }
 }
 
+void dc_aica_dump_channels(void) { aica_mix_dump(g_aica_regs); }
+
 uint32_t dc_hw_get_istnrm(DCHardware *hw) {
     return hw ? hw->sb_istnrm : 0;
 }

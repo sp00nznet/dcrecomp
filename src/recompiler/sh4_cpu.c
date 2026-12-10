@@ -457,7 +457,10 @@ void sh4_poll_irq(SH4CPU *cpu) {
     cpu->fpul = f.fpul; cpu->fpscr = f.fpscr;
     memcpy(cpu->fr, f.fr, sizeof f.fr);
     memcpy(cpu->xf, f.xf, sizeof f.xf);
-    if (g_post_irq_hook) g_post_irq_hook(cpu);
+    /* The hook can switch threads (an RTOS preempting from the interrupt);
+     * by the time it returns here, this thread has been resumed and whatever
+     * ran meanwhile has left its own pc behind. */
+    if (g_post_irq_hook) { g_post_irq_hook(cpu); cpu->pc = saved_pc; }
 }
 
 DCHardware *sh4_get_hardware(void) {
@@ -479,6 +482,17 @@ uint8_t *sh4_get_ram_ptr(void) {
 void dcrecomp_dump_calltrace(int count);
 uint32_t g_vram_page_gen[0x800000u >> SH4_VRAM_PAGE_SHIFT];
 uint32_t g_vram_gen;
+
+
+/* DCRECOMP_AICAMEM=1: log SH-4 accesses to sound RAM (writes below 0x10000, the driver upload, skipped). */
+static int sh4_aica_trace_all = 0;
+static void aica_mem_trace(const char *kind, uint32_t off, uint32_t val, SH4CPU *cpu) {
+    static int on = -1, n = 0;
+    if (on < 0) on = getenv("DCRECOMP_AICAMEM") ? 1 : 0;
+    if (!on || n >= 3000 || (kind[0] == 'W' && (val == 0x44504D44u || (off < 0x10000 && !sh4_aica_trace_all)))) return;
+    n++;
+    printf("[AICAMEM] %s %06X = %08X (pr=%08X)\n", kind, off, val, cpu->pr);
+}
 
 uint8_t *sh4_get_vram_ptr(void) {
     return g_cpu_ref ? g_cpu_ref->vram : NULL;
@@ -821,7 +835,7 @@ uint8_t sh4_read8(SH4CPU *cpu, uint32_t addr) {
         return cpu->vram[phys - 0x05000000];
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        return cpu->aica_ram[phys - DC_AICA_BASE];
+        { uint8_t v8 = cpu->aica_ram[phys - DC_AICA_BASE]; aica_mem_trace("R8 ", phys - DC_AICA_BASE, v8, cpu); return v8; }
     }
     if (is_hw_register(phys) && g_hardware) {
         uint32_t aligned = phys & ~3;
@@ -846,7 +860,7 @@ uint16_t sh4_read16(SH4CPU *cpu, uint32_t addr) {
         return *(uint16_t *)(cpu->vram + (phys - 0x05000000));
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        return *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE));
+        { uint16_t v16 = *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)); aica_mem_trace("R16", phys - DC_AICA_BASE, v16, cpu); return v16; }
     }
     if (is_hw_register(phys) && g_hardware) {
         uint32_t aligned = phys & ~3;
@@ -948,6 +962,13 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
               printf("[WATCHDOG] no frame for %llu ms (frame %d, pc=0x%08X pr=0x%08X sr=0x%08X)\n",
                      (unsigned long long)(now - since), fc, cpu->pc, cpu->pr, cpu->sr);
               dcrecomp_dump_calltrace(160);
+              { const char *ad = getenv("DCRECOMP_AICADUMP");
+                if (ad && cpu->aica_ram) { FILE *f = fopen(ad, "wb");
+                    if (f) { fwrite(cpu->aica_ram, 1, 2 * 1024 * 1024, f); fclose(f);
+                             printf("[WATCHDOG] sound RAM written to %s\n", ad); } } }
+              { const char *rd = getenv("DCRECOMP_RAMDUMP");
+                if (rd && cpu->ram) { FILE *f = fopen(rd, "wb");
+                    if (f) { fwrite(cpu->ram, 1, 16 * 1024 * 1024, f); fclose(f); } } }
           } }
         printf("[HEARTBEAT] t=%llums arm7=%lluk read32 #%uM addr=0x%08X pc=0x%08X pr=0x%08X sr=0x%08X irq=%llu reent=%llu masked=%llu\n",
                (unsigned long long)platform_get_ticks_ms(),
@@ -975,7 +996,7 @@ uint32_t sh4_read32(SH4CPU *cpu, uint32_t addr) {
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
         uint32_t off = phys - DC_AICA_BASE;
-        uint32_t v = *(uint32_t *)(cpu->aica_ram + off);
+        uint32_t v = *(uint32_t *)(cpu->aica_ram + off); aica_mem_trace("R32", off, v, cpu);
         /* Only answer while nothing has written the word - if the game puts
          * its own value there, that is the real state and it wins - and only
          * once the driver would have been up to write it. */
@@ -1052,7 +1073,7 @@ void sh4_write8(SH4CPU *cpu, uint32_t addr, uint8_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        cpu->aica_ram[phys - DC_AICA_BASE] = val;
+        cpu->aica_ram[phys - DC_AICA_BASE] = val; aica_mem_trace("W8 ", phys - DC_AICA_BASE, val, cpu);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1082,7 +1103,7 @@ void sh4_write16(SH4CPU *cpu, uint32_t addr, uint16_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val;
+        *(uint16_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W16", phys - DC_AICA_BASE, val, cpu);
         return;
     }
     if (is_hw_register(phys) && g_hardware) {
@@ -1216,7 +1237,7 @@ void sh4_write32(SH4CPU *cpu, uint32_t addr, uint32_t val) {
         return;
     }
     if (phys >= DC_AICA_BASE && phys < DC_AICA_BASE + DC_AICA_SIZE) {
-        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val;
+        *(uint32_t *)(cpu->aica_ram + (phys - DC_AICA_BASE)) = val; aica_mem_trace("W32", phys - DC_AICA_BASE, val, cpu);
         return;
     }
     if (phys >= 0x00700000 && phys < 0x00710000) {

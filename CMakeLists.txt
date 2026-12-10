@@ -57,6 +57,7 @@ add_library(dcrecomp_core STATIC
     src/hal/pvr2_ta.c
     src/hal/pvr2_render.c
     src/hal/pvr2_tex.c
+    src/hal/aica_mix.c
     src/platform/platform_sdl2.c
 )
 

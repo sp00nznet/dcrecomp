@@ -109,6 +109,9 @@ void platform_sleep_ms(uint32_t ms) {
 #endif
 }
 
+void platform_audio_push(const int16_t *lr, int frames) { (void)lr; (void)frames; }
+int  platform_audio_queued_frames(void) { return 0; }
+
 #else /* HAS_SDL2 */
 
 #include <SDL.h>
@@ -229,6 +232,43 @@ uint64_t platform_get_ticks_us(void) {
 
 void platform_sleep_ms(uint32_t ms) {
     SDL_Delay(ms);
+}
+
+static SDL_AudioDeviceID g_audio_dev;
+static int g_audio_state;   /* 0 = not tried, 1 = open, -1 = unavailable */
+
+static int audio_open(void) {
+    if (g_audio_state) return g_audio_state > 0;
+    g_audio_state = -1;
+    if (getenv("DCRECOMP_NO_AUDIO")) return 0;
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = 44100;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!g_audio_dev) {
+        printf("[AUDIO] no output device: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_PauseAudioDevice(g_audio_dev, 0);
+    g_audio_state = 1;
+    printf("[AUDIO] output open: %d Hz, %d ch, buffer %d\n", have.freq, have.channels, have.samples);
+    return 1;
+}
+
+void platform_audio_push(const int16_t *lr, int frames) {
+    if (!audio_open() || frames <= 0) return;
+    /* Keep latency bounded: the emulated sample clock and the sound card's
+     * drift apart, and a queue that only grows turns into seconds of lag. */
+    if (SDL_GetQueuedAudioSize(g_audio_dev) > 44100 * 4 / 5) return;   /* > 200 ms */
+    SDL_QueueAudio(g_audio_dev, lr, (Uint32)frames * 4);
+}
+
+int platform_audio_queued_frames(void) {
+    if (g_audio_state <= 0) return 0;
+    return (int)(SDL_GetQueuedAudioSize(g_audio_dev) / 4);
 }
 
 #endif /* HAS_SDL2 */

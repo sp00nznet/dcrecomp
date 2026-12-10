@@ -40,7 +40,34 @@ static int      g_count_reads = -1;
  * the case where a driver is spinning on a mailbox rather than a register. */
 static uint16_t *g_ram_reads;
 
+/* Where the driver spends its time: pc sampled every 61 instructions. */
+static uint16_t *g_pc_hist;
+static unsigned g_pc_tick;
+
+static void pc_sample(uint32_t pc) {
+    if (++g_pc_tick % 61) return;
+    if (!g_pc_hist) g_pc_hist = (uint16_t *)calloc(0x200000 / 4, sizeof(uint16_t));
+    if (g_pc_hist) { uint16_t *h = &g_pc_hist[(pc & 0x1FFFFF) >> 2]; if (*h != 0xFFFF) (*h)++; }
+}
+
+static void dump_pc_hist(void) {
+    if (!g_pc_hist) return;
+    uint32_t top[10] = {0};
+    for (uint32_t i = 0; i < 0x200000 / 4; i++)
+        for (int k = 0; k < 10; k++)
+            if (g_pc_hist[i] > g_pc_hist[top[k]]) {
+                for (int j = 9; j > k; j--) top[j] = top[j - 1];
+                top[k] = i; break;
+            }
+    printf("[ARM7] hottest pc:");
+    for (int k = 0; k < 10 && g_pc_hist[top[k]]; k++)
+        printf("  %05X x%u", top[k] * 4, g_pc_hist[top[k]]);
+    printf("\n");
+    memset(g_pc_hist, 0, 0x200000 / 4 * sizeof(uint16_t));
+}
+
 void arm7_dump_polled_ram(void) {
+    dump_pc_hist();
     if (!g_ram_reads) return;
     uint32_t top[6] = {0};
     uint32_t n = (g_ram_mask + 1) >> 2;
@@ -435,8 +462,15 @@ static void step(ARM7 *cpu) {
             cpu->r[rn] = writeback;
 
         if (load && (list & 0x8000)) {
-            if (use_user)                       /* LDM ^ with r15: mode return */
-                cpu->cpsr = cpu->spsr;
+            if (use_user) {                     /* LDM ^ with r15: mode return */
+                /* Through set_mode, so the interrupted mode's banked r13/r14
+                 * come back: copying SPSR into CPSR alone left the handler's
+                 * registers in view, and the driver resumed with FIQ's link
+                 * register - a `mov pc, lr` then returned to itself forever. */
+                uint32_t sp = cpu->spsr;
+                set_mode(cpu, sp & 0x1F);
+                cpu->cpsr = sp;
+            }
             return;                             /* r15 came from memory */
         }
         cpu->r[15] = addr + 4;
@@ -637,8 +671,11 @@ static void step(ARM7 *cpu) {
         if (s) {
             if (rd == 15 && write) {
                 /* Writing the PC with S set is how an exception returns. */
-                cpu->cpsr = cpu->spsr;
-                set_mode(cpu, cpu->cpsr & 0x1F);
+                /* set_mode first: it compares against the current mode, so
+                 * writing CPSR before it made the switch a no-op. */
+                uint32_t sp = cpu->spsr;
+                set_mode(cpu, sp & 0x1F);
+                cpu->cpsr = sp;
             } else {
                 set_nz(cpu, res);
                 if (logical) {
@@ -678,6 +715,7 @@ int arm7_run(ARM7 *cpu, int budget) {
         return 0;
     int n = 0;
     while (n < budget) {
+        pc_sample(cpu->r[15]);
         step(cpu);
         n++;
     }

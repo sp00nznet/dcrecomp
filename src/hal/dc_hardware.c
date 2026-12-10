@@ -12,6 +12,7 @@
 #include "platform/platform.h"
 #include <stdlib.h>
 #include <string.h>
+#include "hal/aica_mix.h"
 #include <stdio.h>
 
 /* Internal hardware state */
@@ -828,6 +829,9 @@ static void aica_advance_timer_a(void) {
         return;
     frac_us = (uint32_t)(elapsed - (uint64_t)samples * 10000 / 441);
     last_us = now_us;
+    /* The channels play off the same sample clock. A long gap (a breakpoint,
+     * a stall) is not worth catching up on: cap it at 100 ms. */
+    aica_mix_generate(g_aica_regs, samples > 4410 ? 4410 : (int)samples);
 
     uint32_t *ta = aica_reg(AICA_TIMER_A);
     uint32_t count = (*ta & 0xFF) + (samples >> ((*ta >> 8) & 7));
@@ -866,6 +870,8 @@ uint32_t dc_aica_reg_read(uint32_t off) {
     off &= AICA_REG_SIZE - 1;
     if (off == AICA_INTREQ)
         return aica_int_level();
+    if (off == 0x2810 || off == 0x2814)
+        return aica_mix_monitor_read(g_aica_regs, off);
     return g_aica_regs[off / 4];
 }
 
@@ -910,6 +916,12 @@ void dc_aica_reg_write(uint32_t off, uint32_t val) {
     }
     uint32_t prev = g_aica_regs[off / 4];
     g_aica_regs[off / 4] = val;
+    /* KYONEX (bit 15 of any channel's first word) applies every channel's
+     * KYONB at once; it is a trigger, not state. */
+    if (off < 0x2000 && (off & 0x7F) == 0 && (val & 0x8000)) {
+        g_aica_regs[off / 4] = val & ~0x8000u;
+        aica_mix_keyonex(g_aica_regs);
+    }
 
     if (off == AICA_ARM_RESET_OFF && (prev & 1) && !(val & 1)) {
         /* Released. The driver the game uploaded into sound RAM starts running

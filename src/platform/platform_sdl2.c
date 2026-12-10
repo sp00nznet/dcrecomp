@@ -243,8 +243,10 @@ void platform_sleep_ms(uint32_t ms) {
  * SDL_QueueAudio had neither: a burst parked a fifth of a second of sound in
  * the queue for good, and its overflow guard threw whole chunks away. */
 #define AUD_RING   16384                 /* frames, power of two */
-#define AUD_TARGET 1536                  /* ~35 ms */
-#define AUD_CEIL   3072                  /* ~70 ms */
+/* Defaults; DCRECOMP_AUDIO_LATENCY (ms) moves the target, the ceiling is
+ * twice it. */
+static int AUD_TARGET = 1536;            /* ~35 ms */
+static int AUD_CEIL   = 3072;            /* ~70 ms */
 static int16_t g_ring[AUD_RING * 2];
 static SDL_atomic_t g_wr, g_rd;          /* frame counters, wrap freely */
 static int16_t g_last[2];
@@ -314,7 +316,16 @@ static int audio_open(void) {
     want.freq = 44100;
     want.format = AUDIO_S16SYS;
     want.channels = 2;
-    want.samples = 512;
+    { const char *e = getenv("DCRECOMP_AUDIO_BUFFER");
+      int b = e ? atoi(e) : 512;
+      if (b < 64) b = 64; if (b > 8192) b = 8192;
+      want.samples = (Uint16)b; }
+    { const char *e = getenv("DCRECOMP_AUDIO_LATENCY");
+      if (e && atoi(e) > 0) {
+          int ms = atoi(e); if (ms > 300) ms = 300;
+          AUD_TARGET = 441 * ms / 10; AUD_CEIL = AUD_TARGET * 2;
+          if (AUD_CEIL > AUD_RING - 1024) AUD_CEIL = AUD_RING - 1024;
+      } }
     want.callback = audio_cb;
     g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (!g_audio_dev) {
@@ -323,7 +334,9 @@ static int audio_open(void) {
     }
     SDL_PauseAudioDevice(g_audio_dev, 0);
     g_audio_state = 1;
-    printf("[AUDIO] output open: %d Hz, %d ch, buffer %d\n", have.freq, have.channels, have.samples);
+    printf("[AUDIO] output open: driver %s, %d Hz, %d ch, buffer %d, target %d frames\n",
+           SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?",
+           have.freq, have.channels, have.samples, AUD_TARGET);
     return 1;
 }
 
@@ -346,7 +359,7 @@ void platform_audio_push(const int16_t *lr, int frames) {
       if (!t0) t0 = now;
       if (getenv("DCRECOMP_AUDIOLOG") && now - t0 > 2000) {
           t0 = now;
-          printf("[AUDIO] fill %d frames, underruns %u, dropped %u, pushed %u, consumed %u\n", wr + frames - SDL_AtomicGet(&g_rd), g_underruns, g_dropped, g_pushed, g_consumed);
+          { extern unsigned g_clipped; printf("[AUDIO] fill %d frames, underruns %u, dropped %u, pushed %u, consumed %u, clipped %u\n", wr + frames - SDL_AtomicGet(&g_rd), g_underruns, g_dropped, g_pushed, g_consumed, g_clipped); }
       } }
 }
 

@@ -39,6 +39,7 @@ typedef struct {
 } Chan;
 
 static Chan g_ch[NCH];
+unsigned g_clipped;   /* samples clamped to 16 bits, for the audio log */
 static const uint32_t *g_regs;   /* AICA register file, 32-bit words */
 
 static inline uint32_t R(int ch, int off) { return g_regs[(ch * 0x80 + off) / 4] & 0xFFFF; }
@@ -190,7 +191,12 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
     if (!ram) return;
     int mvol = g_regs[0x2800 / 4] & 15;
     double mg = mvol ? pow(10.0, -(15 - mvol) * 3.0 / 20.0) : 0.0;
-    int mgi = (int)(mg * 4096.0);
+    /* DCRECOMP_AUDIO_VOLUME: percent, default 100. Lower it if loud passages
+     * clip - the mix is summed and then clamped to 16 bits. */
+    static int vol = -1;
+    if (vol < 0) { const char *e = getenv("DCRECOMP_AUDIO_VOLUME"); vol = e ? atoi(e) : 100;
+                   if (vol < 0) vol = 0; if (vol > 200) vol = 200; }
+    int mgi = (int)(mg * 4096.0 * vol / 100);
 
     while (frames > 0) {
         int n = frames > 4096 ? 4096 : frames;
@@ -235,6 +241,7 @@ void aica_mix_generate(const uint32_t *regs, int frames) {
         }
         for (int i = 0; i < 2 * n; i++) {
             int v = (acc[i] * mgi) >> 12;
+            if (v > 32767 || v < -32768) g_clipped++;
             buf[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
         }
         platform_audio_push(buf, n);

@@ -818,24 +818,35 @@ static uint32_t *aica_reg(uint32_t off) {
  * is what the hardware would do too - SCIPD is a bit, not a count. */
 static void aica_advance_timer_a(void) {
     static uint64_t last_us;
-    static uint32_t frac_us;
+    static uint64_t acc;      /* microseconds x 441, not yet turned into samples */
 
     uint64_t now_us = platform_get_ticks_us();
     if (!last_us) { last_us = now_us; return; }
 
-    uint64_t elapsed = now_us - last_us + frac_us;
-    uint32_t samples = (uint32_t)(elapsed * 441 / 10000);   /* 44.1 per ms */
+    /* Keep the remainder in sample units. Converting it back to microseconds
+     * with integer division (10000/441 = 22, not 22.68) dropped a little time
+     * on every call; called every few microseconds, the clock ran ~3% fast and
+     * the audio ring had to throw the surplus away - an audible click each
+     * time. */
+    acc += (now_us - last_us) * 441;
+    last_us = now_us;
+    uint32_t samples = (uint32_t)(acc / 10000);
     if (!samples)
         return;
-    frac_us = (uint32_t)(elapsed - (uint64_t)samples * 10000 / 441);
-    last_us = now_us;
+    acc -= (uint64_t)samples * 10000;
     /* The channels play off the same sample clock. A long gap (a breakpoint,
      * a stall) is not worth more than a second; the audio ring drops what
      * would put it too far ahead anyway. */
     aica_mix_generate(g_aica_regs, samples > 44100 ? 44100 : (int)samples);
 
     uint32_t *ta = aica_reg(AICA_TIMER_A);
-    uint32_t count = (*ta & 0xFF) + (samples >> ((*ta >> 8) & 7));
+    /* Prescaler remainder carried too, for the same reason. */
+    static uint32_t pre_acc;
+    int ps = (*ta >> 8) & 7;
+    pre_acc += samples;
+    uint32_t ticks = pre_acc >> ps;
+    pre_acc &= (1u << ps) - 1;
+    uint32_t count = (*ta & 0xFF) + ticks;
     if (count > 0xFF) {
         g_timer_a_fires++;
         *aica_reg(AICA_SCIPD) |= 1u << AICA_INT_TIMER_A;

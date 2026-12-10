@@ -830,8 +830,9 @@ static void aica_advance_timer_a(void) {
     frac_us = (uint32_t)(elapsed - (uint64_t)samples * 10000 / 441);
     last_us = now_us;
     /* The channels play off the same sample clock. A long gap (a breakpoint,
-     * a stall) is not worth catching up on: cap it at 100 ms. */
-    aica_mix_generate(g_aica_regs, samples > 4410 ? 4410 : (int)samples);
+     * a stall) is not worth more than a second; the audio ring drops what
+     * would put it too far ahead anyway. */
+    aica_mix_generate(g_aica_regs, samples > 44100 ? 44100 : (int)samples);
 
     uint32_t *ta = aica_reg(AICA_TIMER_A);
     uint32_t count = (*ta & 0xFF) + (samples >> ((*ta >> 8) & 7));

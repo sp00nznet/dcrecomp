@@ -309,7 +309,7 @@ uint32_t aica_mix_monitor_read(const uint32_t *regs, uint32_t off) {
  * loud, to tell a quiet or distorted passage apart. */
 void aica_mix_dump(const uint32_t *regs) {
     g_regs = regs;
-    printf("[AICA-DUMP] MVOL=%u  active channels:\n", g_regs[0x2800 / 4] & 15);
+    { static unsigned n; printf("[AICA-DUMP] #%u t=%llums MVOL=%u  active channels:\n", ++n, (unsigned long long)platform_get_ticks_ms(), g_regs[0x2800 / 4] & 15); }
     for (int ch = 0; ch < NCH; ch++) {
         Chan *c = &g_ch[ch];
         if (!c->playing) continue;

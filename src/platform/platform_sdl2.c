@@ -122,6 +122,8 @@ static SDL_Window *g_window = NULL;
 static SDL_GLContext g_gl_context = NULL;
 static bool g_running = true;
 static SDL_AudioDeviceID g_audio_dev;
+static uint64_t g_title_reset;
+static char g_title[128] = "Border Down";
 
 int platform_init(int width, int height, const char *title) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
@@ -134,6 +136,7 @@ int platform_init(int width, int height, const char *title) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
+    snprintf(g_title, sizeof g_title, "%s", title);
     g_window = SDL_CreateWindow(title,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         width, height,
@@ -182,6 +185,10 @@ void platform_quit(void) {
 
 bool platform_poll_events(DCHardware *hw) {
     SDL_Event event;
+    if (g_title_reset && SDL_GetTicks64() > g_title_reset) {
+        g_title_reset = 0;
+        if (g_window) SDL_SetWindowTitle(g_window, g_title);
+    }
     while (SDL_PollEvent(&event)) {
         switch (event.type) {
         case SDL_QUIT:
@@ -205,7 +212,12 @@ bool platform_poll_events(DCHardware *hw) {
                     SDL_SetWindowFullscreen(g_window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
                     break;
                 }
-                if (k == SDLK_F12) { dc_aica_dump_channels(); break; }
+                if (k == SDLK_F12) {
+                    dc_aica_dump_channels();
+                    SDL_SetWindowTitle(g_window, "Border Down  -  canales de audio anotados en el log");
+                    g_title_reset = SDL_GetTicks64() + 2000;
+                    break;
+                }
             }
 
             switch (event.key.keysym.sym) {
@@ -381,6 +393,11 @@ void platform_audio_push(const int16_t *lr, int frames) {
         g_ring[k] = lr[2 * i]; g_ring[k + 1] = lr[2 * i + 1];
     }
     SDL_AtomicSet(&g_wr, wr + frames);
+    /* DCRECOMP_AUDIODUMP=1: write the playing channels to the log every 6 s. */
+    { static int on = -1; static uint64_t td;
+      if (on < 0) on = getenv("DCRECOMP_AUDIODUMP") ? 1 : 0;
+      uint64_t now = SDL_GetTicks64();
+      if (on && now - td > 6000) { td = now; dc_aica_dump_channels(); } }
     { static uint64_t t0; uint64_t now = SDL_GetTicks64();
       if (!t0) t0 = now;
       if (getenv("DCRECOMP_AUDIOLOG") && now - t0 > 2000) {
